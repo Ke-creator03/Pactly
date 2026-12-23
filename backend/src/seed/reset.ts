@@ -21,6 +21,7 @@
 import { existsSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { systemClock, type Clock } from "../clock.js";
 import { config } from "../config.js";
 import { openDatabase, closeDatabase } from "../db/client.js";
 import { DEMO_PROVIDERS, seedDemoData } from "./demoData.js";
@@ -57,11 +58,14 @@ export interface ResetDemoDatabaseResult {
   providerLinks: string[];
 }
 
-export async function resetDemoDatabase(databasePath: string = config.databasePath): Promise<ResetDemoDatabaseResult> {
+export async function resetDemoDatabase(
+  databasePath: string = config.databasePath,
+  clock: Clock = systemClock,
+): Promise<ResetDemoDatabaseResult> {
   deleteDatabaseFile(databasePath);
   const { db, sqlite } = openDatabase(databasePath);
   try {
-    await seedDemoData(db, "[demo:reset]");
+    await seedDemoData(db, "[demo:reset]", clock);
   } finally {
     closeDatabase({ db, sqlite });
   }

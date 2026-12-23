@@ -28,6 +28,7 @@
  *    amounts does not hammer the anchor with one request per pixel of
  *    difference below what anyone can see.
  */
+import { clockFromMsFn, systemClock, type Clock } from "../clock.js";
 import { config } from "../config.js";
 import { AnchorQuoteUnavailableError, AnchorQuoteUnsupportedError } from "./errors.js";
 import { discoverAnchorSepEndpoints } from "./stellar-toml.js";
@@ -271,7 +272,7 @@ function readQuoteMaxAge(body: unknown, quotedAtSeconds: number): number {
  */
 export function isQuoteStale(
   quote: Pick<IndicativePrice, "quotedAt" | "maxAgeSeconds">,
-  nowSeconds: number = Math.floor(Date.now() / 1000),
+  nowSeconds: number = systemClock.nowSeconds(),
 ): boolean {
   return nowSeconds >= quote.quotedAt + quote.maxAgeSeconds;
 }
@@ -279,7 +280,7 @@ export function isQuoteStale(
 /** A quote at this moment is never older than its own age. */
 export function quoteIsFresh(
   quote: Pick<IndicativePrice, "quotedAt" | "maxAgeSeconds">,
-  nowSeconds: number = Math.floor(Date.now() / 1000),
+  nowSeconds: number = systemClock.nowSeconds(),
 ): boolean {
   return !isQuoteStale(quote, nowSeconds);
 }
@@ -299,8 +300,9 @@ export interface FetchIndicativePriceOptions {
    * resolution, and the SEP-38 calls themselves) -- defaults to the real
    * network. */
   fetchImpl?: Sep38FetchLike;
-  /** Epoch milliseconds -- defaults to `Date.now()`. A test's own seam for
-   * the cache TTL and the returned `quotedAt`. */
+  /** Injectable wall clock -- defaults to the composition root's clock. */
+  clock?: Clock;
+  /** Legacy epoch-ms callback -- prefer `clock`. */
   now?: () => number;
   /** Bypasses (and, on success, refreshes) both caches -- a test's own
    * concern; the real caller never sets this. */
@@ -348,7 +350,8 @@ export async function fetchIndicativePrice(
   options: FetchIndicativePriceOptions = {},
 ): Promise<IndicativePrice> {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
-  const nowMs = options.now ? options.now() : Date.now();
+  const clock = options.now ? clockFromMsFn(options.now) : (options.clock ?? systemClock);
+  const nowMs = clock.nowMs();
   const amountUnits = BigInt(amount);
 
   const cfg = await resolveQuoteConfig(fetchImpl, options.forceRefresh ?? false);
@@ -357,7 +360,11 @@ export async function fetchIndicativePrice(
   const roundedAmount = (amountUnits / cacheRoundingUnit) * cacheRoundingUnit;
   const cacheKey = `${cfg.sellAsset}|${cfg.buyAsset}|${roundedAmount.toString()}`;
   const cached = options.forceRefresh ? undefined : priceCache.get(cacheKey);
-  if (cached && nowMs - cached.quotedAtMs < Math.min(PRICE_CACHE_TTL_MS, cached.maxAgeSeconds * 1000)) {
+  if (
+    cached &&
+    nowMs >= cached.quotedAtMs &&
+    nowMs - cached.quotedAtMs < Math.min(PRICE_CACHE_TTL_MS, cached.maxAgeSeconds * 1000)
+  ) {
     const quotedAt = Math.floor(cached.quotedAtMs / 1000);
     return {
       amount,

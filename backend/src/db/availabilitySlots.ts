@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
 
+import { systemClock, type Clock } from "../clock.js";
 import type { Db } from "./client.js";
 import { slotNotOnClosedDate } from "./closedDates.js";
 import { availabilitySlots, bookings } from "./schema.js";
@@ -54,6 +55,7 @@ function isBookingActive(booking: Pick<typeof bookings.$inferSelect, "escrowStat
 export interface ListFutureSlotsOptions {
   /** Injectable clock (UTC epoch seconds) -- defaults to the real one. */
   now?: number;
+  clock?: Clock;
   /** Caps the window to `now + withinSeconds` (the public route's "next 30
    * days"). Omitted entirely for a provider's own view, which sees every
    * future slot regardless of how far out it is. */
@@ -70,7 +72,7 @@ export async function listFutureSlots(
   providerProfileId: string,
   options: ListFutureSlotsOptions = {},
 ): Promise<AvailabilitySlotRow[]> {
-  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const now = options.now ?? (options.clock ?? systemClock).nowSeconds();
   const conditions = [
     eq(availabilitySlots.providerProfileId, providerProfileId),
     gt(availabilitySlots.startsAt, now),
@@ -89,6 +91,7 @@ export async function listFutureSlots(
 export interface EarliestFutureSlotsOptions {
   /** Injectable clock (UTC epoch seconds) -- defaults to the real one. */
   now?: number;
+  clock?: Clock;
   /** Caps how many of each provider's earliest slots are kept -- the
    * card's "up to three earliest open slots" (Story 3.2 AC3). Unset keeps
    * every future slot for every requested provider. */
@@ -114,7 +117,7 @@ export async function listEarliestFutureSlotsByProvider(
   if (providerProfileIds.length === 0) {
     return result;
   }
-  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const now = options.now ?? (options.clock ?? systemClock).nowSeconds();
   const limit = options.limit ?? Number.POSITIVE_INFINITY;
   const rows = await db
     .select()
@@ -186,7 +189,7 @@ export async function listOpenFutureSlots(
   providerProfileId: string,
   options: ListFutureSlotsOptions = {},
 ): Promise<AvailabilitySlotRow[]> {
-  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const now = options.now ?? (options.clock ?? systemClock).nowSeconds();
   const conditions = [
     eq(availabilitySlots.providerProfileId, providerProfileId),
     gt(availabilitySlots.startsAt, now),
@@ -249,7 +252,7 @@ export async function listOpenSlotsInRange(
   providerProfileId: string,
   rangeStart: number,
   rangeEnd: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<number[]> {
   const rows = await db
     .select({ startsAt: availabilitySlots.startsAt })
@@ -288,7 +291,7 @@ export async function closeSlotsInRange(
   providerProfileId: string,
   rangeStart: number,
   rangeEnd: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<number> {
   let closed = 0;
   db.transaction((tx) => {
@@ -361,17 +364,19 @@ export async function replaceFutureSlots(
   db: Db,
   providerProfileId: string,
   slots: number[],
-  now: number = Math.floor(Date.now() / 1000),
+  now?: number,
+  clock: Clock = systemClock,
 ): Promise<void> {
+  const effectiveNow = now ?? clock.nowSeconds();
   const uniqueSorted = [...new Set(slots)].sort((a, b) => a - b);
   const desired = new Set(uniqueSorted);
-  const createdAt = Date.now();
+  const createdAt = clock.nowMs();
 
   db.transaction((tx) => {
     const futureSlots = tx
       .select()
       .from(availabilitySlots)
-      .where(and(eq(availabilitySlots.providerProfileId, providerProfileId), gt(availabilitySlots.startsAt, now)))
+      .where(and(eq(availabilitySlots.providerProfileId, providerProfileId), gt(availabilitySlots.startsAt, effectiveNow)))
       .all();
 
     for (const slot of futureSlots) {
@@ -380,7 +385,7 @@ export async function replaceFutureSlots(
         .from(bookings)
         .where(eq(bookings.slotId, slot.id))
         .all();
-      const isActive = bookingsForSlot.some((booking) => isBookingActive(booking, now));
+      const isActive = bookingsForSlot.some((booking) => isBookingActive(booking, effectiveNow));
 
       if (isActive) {
         // Never touched, regardless of the caller's own desired set --
@@ -404,7 +409,7 @@ export async function replaceFutureSlots(
       if (bookingsForSlot.length === 0) {
         tx.delete(availabilitySlots).where(eq(availabilitySlots.id, slot.id)).run();
       } else if (slot.withdrawnAt === null) {
-        tx.update(availabilitySlots).set({ withdrawnAt: now }).where(eq(availabilitySlots.id, slot.id)).run();
+        tx.update(availabilitySlots).set({ withdrawnAt: effectiveNow }).where(eq(availabilitySlots.id, slot.id)).run();
       }
     }
 

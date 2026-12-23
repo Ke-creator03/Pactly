@@ -14,6 +14,7 @@
  */
 import { randomUUID } from "node:crypto";
 
+import { systemClock, type Clock } from "../clock.js";
 import { getCategoryById, type CategoryRow } from "../db/categories.js";
 import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
@@ -251,10 +252,19 @@ async function categoryForRow(db: Db, row: ProviderApplicationRow): Promise<Cate
   return category;
 }
 
+export interface ApplyAsProviderDeps {
+  clock?: Clock;
+}
+
 /** `POST /me/provider/application`: validates, refuses a second live
  * application or an already-listed wallet, then records the application
  * and creates (or, after a rejection, rewrites) the unapproved profile. */
-export async function applyAsProvider(db: Db, walletAddress: string, input: ProviderApplicationInput): Promise<ProviderApplicationView> {
+export async function applyAsProvider(
+  db: Db,
+  walletAddress: string,
+  input: ProviderApplicationInput,
+  deps: ApplyAsProviderDeps = {},
+): Promise<ProviderApplicationView> {
   // Issue #125: refuse a wallet that isn't a Stellar G... address -- a
   // custodial passkey-kit wallet (C...) or anything else is never a wallet
   // this backend can hold a profile or an escrow deposit for.
@@ -286,7 +296,7 @@ export async function applyAsProvider(db: Db, walletAddress: string, input: Prov
     throw new AlreadyAProviderError();
   }
 
-  const now = Date.now();
+  const now = (deps.clock ?? systemClock).nowMs();
   const profileValues = {
     categoryId: input.categoryId,
     displayName: cleanText(input.name),
@@ -423,6 +433,7 @@ export interface DecideApplicationDeps {
    * through -- defaults to the real anchor and Horizon reads, same shape as
    * `services/booking.ts`'s own `LockDepositDeps.usdcTrustline`. */
   usdcTrustline?: UsdcTrustlineDeps;
+  clock?: Clock;
 }
 
 /** `POST /admin/applications/:id/decide`. Approving puts the applicant's
@@ -469,7 +480,7 @@ export async function decideApplication(
     await requireUsdcTrustline(profile.walletAddress, deps.usdcTrustline);
   }
 
-  const decisionAt = Date.now();
+  const decisionAt = (deps.clock ?? systemClock).nowMs();
   const state: Exclude<ProviderApplicationState, "pending"> = outcome === "approve" ? "approved" : "rejected";
   const auditReason = outcome === "reject" ? cleanReason : cleanReason.length > 0 ? cleanReason : null;
 

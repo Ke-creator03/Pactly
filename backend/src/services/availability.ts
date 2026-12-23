@@ -8,6 +8,7 @@
  */
 import { and, eq } from "drizzle-orm";
 
+import { systemClock } from "../clock.js";
 import type { Db } from "../db/client.js";
 import { availabilitySlots, bookings } from "../db/schema.js";
 import {
@@ -380,7 +381,7 @@ export async function closeDate(
   db: Db,
   walletAddress: string,
   date: unknown,
-  now: number = Date.now(),
+  now: number = systemClock.nowMs(),
 ): Promise<string[]> {
   if (!isValidClosedDate(date)) {
     throw new InvalidClosedDateError(date);
@@ -518,7 +519,7 @@ export async function listOfferedSlotsInRange(
   rangeEnd: number,
   sessionLengthMinutes: number,
   bufferMinutes: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<number[]> {
   const open = await listOpenSlotsInRange(db, providerProfileId, rangeStart, rangeEnd, now);
   if (bufferMinutes <= 0) {
@@ -617,7 +618,7 @@ export interface CloseProviderDateInput {
   /** Optional last day closed, inclusive, `YYYY-MM-DD`. Omitted means only
    * `date`. At most {@link MAX_CLOSE_RANGE_DAYS} days in all. */
   endDate?: string;
-  /** `new Date().getTimezoneOffset()` from the caller's browser -- the same
+  /** `Date.prototype.getTimezoneOffset()` from the caller's browser -- the same
    * signed-minutes convention `POST /bookings/hold` already uses. Omitted
    * means UTC. */
   tzOffsetMinutes?: number;
@@ -695,7 +696,7 @@ export async function rescheduleLockedBooking(
   bookingId: string,
   walletAddress: string,
   newSlotStartsAt: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<BookingView> {
   const booking = await getBookingForClient(db, bookingId, walletAddress);
   if (booking.escrowState !== "locked") {
@@ -745,7 +746,7 @@ export async function closeProviderDate(
   db: Db,
   walletAddress: string,
   input: CloseProviderDateInput,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<CloseProviderDateView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {

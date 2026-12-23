@@ -12,6 +12,7 @@
  * value ever fetched does this throw {@link RateUnavailableError}.
  */
 import { fetchIndicativePrice, type Sep38FetchLike } from "../anchor/sep38.js";
+import { clockFromMsFn, systemClock, type Clock } from "../clock.js";
 
 /** 1 USDC in smallest units (7 decimals). */
 const ONE_USDC = "10000000";
@@ -36,21 +37,24 @@ export interface TryRate {
 
 export interface GetTryRateOptions {
   fetchImpl?: Sep38FetchLike;
-  /** Epoch milliseconds -- defaults to `Date.now()`. */
+  /** Injectable wall clock -- defaults to the composition root's clock. */
+  clock?: Clock;
+  /** Legacy epoch-ms callback -- prefer `clock`. */
   now?: () => number;
 }
 
 let cached: { value: TryRate; fetchedAtMs: number } | undefined;
 
 export async function getTryRate(options: GetTryRateOptions = {}): Promise<TryRate> {
-  const nowMs = options.now ? options.now() : Date.now();
-  if (cached && nowMs - cached.fetchedAtMs < RATE_CACHE_TTL_MS) {
+  const clock = options.now ? clockFromMsFn(options.now) : (options.clock ?? systemClock);
+  const nowMs = clock.nowMs();
+  if (cached && nowMs >= cached.fetchedAtMs && nowMs - cached.fetchedAtMs < RATE_CACHE_TTL_MS) {
     return cached.value;
   }
   try {
     const price = await fetchIndicativePrice(
       { amount: ONE_USDC },
-      { fetchImpl: options.fetchImpl, now: options.now, forceRefresh: true },
+      { fetchImpl: options.fetchImpl, clock, forceRefresh: true },
     );
     const value: TryRate = {
       rate: price.fiat.amount,

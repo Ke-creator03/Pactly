@@ -6,6 +6,7 @@
  * issue names are written -- never a client email or an intake answer,
  * because neither is selected.
  */
+import { systemClock } from "../clock.js";
 import { getProviderProfileByWallet } from "../db/providerProfiles.js";
 import { listBookingRowsForProviderInRange, type BookingWithSlot } from "../db/bookings.js";
 import { NotAProviderError } from "./profile.js";
@@ -65,7 +66,7 @@ function bookingStatus(booking: BookingWithSlot["booking"], now: number): string
 
 /** The file's own body: the six named columns, in that order, one row per
  * booking whose slot starts inside the range. */
-export function buildProviderBookingsCsv(rows: BookingWithSlot[], now: number = Math.floor(Date.now() / 1000)): string {
+export function buildProviderBookingsCsv(rows: BookingWithSlot[], now: number = systemClock.nowSeconds()): string {
   const lines = [CSV_HEADER.join(",")];
   for (const { booking, slotStartsAt } of rows) {
     const start = slotStartsAt === null ? "" : new Date(slotStartsAt * 1000).toISOString();
@@ -105,7 +106,7 @@ export async function exportProviderBookings(
   db: Db,
   walletAddress: string,
   range: ExportRange,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderBookingsExport> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {

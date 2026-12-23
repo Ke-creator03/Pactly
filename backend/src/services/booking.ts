@@ -43,6 +43,7 @@ import { randomBytes } from "node:crypto";
 import { TransactionBuilder } from "@stellar/stellar-sdk";
 import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
 
+import { systemClock, type Clock } from "../clock.js";
 import { config } from "../config.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
 import { defaultEscrowAdapter } from "../escrow/trustless-work/client.js";
@@ -188,7 +189,11 @@ export interface CreateBookingHoldInput {
  * `POST /bookings/hold` route uses; this function stays for tests and
  * seed data that just need a booking row to exist.
  */
-export async function createBookingHold(db: Db, input: CreateBookingHoldInput): Promise<string> {
+export async function createBookingHold(
+  db: Db,
+  input: CreateBookingHoldInput,
+  clock: Clock = systemClock,
+): Promise<string> {
   const bookingId = input.bookingId ?? generateBookingId();
   await insertBooking(db, {
     id: bookingId,
@@ -200,7 +205,7 @@ export async function createBookingHold(db: Db, input: CreateBookingHoldInput): 
     cancelDeadline: input.cancelDeadline,
     slotId: input.slotId,
     holdExpiresAt: input.holdExpiresAt,
-    createdAt: Date.now(),
+    createdAt: clock.nowMs(),
   });
   return bookingId;
 }
@@ -424,7 +429,9 @@ export interface HoldSlotResult {
 }
 
 export interface HoldSlotDeps {
-  /** Injectable clock (UTC epoch seconds) -- defaults to the real one. */
+  /** Injectable wall clock -- defaults to the composition root's clock. */
+  clock?: Clock;
+  /** Legacy UTC epoch seconds override -- prefer `clock`. */
   now?: number;
   /** Overrides how the USDC token address is resolved -- defaults to the
    * real, cached anchor lookup (`anchor/usdc.ts`). */
@@ -464,7 +471,8 @@ function dayRange(startsAt: number, tzOffsetMinutes = 0): { start: number; end: 
 const MAX_PENDING_HOLDS_PER_WALLET = 3;
 
 export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps = {}): Promise<HoldSlotResult> {
-  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const clock = deps.clock ?? systemClock;
+  const now = deps.now ?? clock.nowSeconds();
   const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
 
   const profile = await getProviderProfileById(db, input.providerProfileId);
@@ -591,7 +599,7 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
       slotId: slot.id,
       holdExpiresAt,
       intakeAnswers: serializeIntakeAnswers(intakeAnswers),
-      createdAt: Date.now(),
+      createdAt: clock.nowMs(),
     },
     now,
   );
@@ -836,7 +844,7 @@ export async function declineHold(
   db: Db,
   bookingId: string,
   providerWalletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<void> {
   const booking = await getBookingForProvider(db, bookingId, providerWalletAddress);
   const declined = auditedTransaction(db, (tx) => {
@@ -852,7 +860,9 @@ export async function declineHold(
 }
 
 export interface LockDepositDeps {
-  /** Injectable clock (UTC epoch seconds) -- defaults to the real one. */
+  /** Injectable wall clock -- defaults to the composition root's clock. */
+  clock?: Clock;
+  /** Legacy UTC epoch seconds override -- prefer `clock`. */
   now?: number;
   /** An explicit request to discard the currently-persisted (never
    * submitted) deploy and build a fresh one -- the caller's own decision,
@@ -1040,7 +1050,7 @@ export async function lockDeposit(
   adapter: EscrowAdapter = defaultEscrowAdapter,
   deps: LockDepositDeps = {},
 ): Promise<LockDepositResult> {
-  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const now = deps.now ?? (deps.clock ?? systemClock).nowSeconds();
   const booking = await requireBooking(db, bookingId);
   if (booking.escrowState !== null) {
     throw new BookingEscrowStateError(`Booking "${bookingId}" already has escrow_state "${booking.escrowState}"; lockDeposit cannot run again`);
@@ -1175,6 +1185,7 @@ export async function lockDeposit(
 }
 
 export interface FundDepositDeps {
+  clock?: Clock;
   now?: number;
   /** Issue #5: asks the network whether one transaction hash has already
    * settled successfully. Only ever consulted for a fund transaction this
@@ -1237,7 +1248,7 @@ export async function fundDeposit(
   adapter: EscrowAdapter = defaultEscrowAdapter,
   deps: FundDepositDeps = {},
 ): Promise<UnsignedTransaction> {
-  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const now = deps.now ?? (deps.clock ?? systemClock).nowSeconds();
   const booking = await requireBooking(db, bookingId);
   if (!booking.escrowContractId || !booking.deploySubmittedAt) {
     throw new BookingEscrowStateError(
@@ -1305,6 +1316,7 @@ export async function resolveBookingDispute(
   outcome: DisputeOutcome,
   adapter: EscrowAdapter = defaultEscrowAdapter,
   audit?: { adminWallet: string; reason?: string },
+  clock: Clock = systemClock,
 ): Promise<ResolveBookingDisputeResult> {
   const booking = await requireBooking(db, bookingId);
   // Issue #33: a second resolve returns the stored outcome and does not
@@ -1342,7 +1354,8 @@ export async function resolveBookingDispute(
     distributions: [{ address: targetAddress, amount: booking.depositAmount }],
   });
 
-  const decidedAt = Math.floor(Date.now() / 1000);
+  const decidedAt = clock.nowSeconds();
+  const decidedAtMs = clock.nowMs();
   auditedTransaction(db, (tx) => {
     recordEscrowDisputeResolutionSync(tx, {
       bookingId,
@@ -1369,7 +1382,7 @@ export async function resolveBookingDispute(
         action: "resolve-dispute",
         targetId: bookingId,
         reason: cleanReason.length > 0 ? cleanReason : null,
-        decidedAt: Date.now(),
+        decidedAt: decidedAtMs,
       });
     }
   });
@@ -1395,7 +1408,7 @@ export async function withdrawDispute(
   db: Db,
   bookingId: string,
   walletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<{ bookingId: string; escrowState: "locked" | "disputed"; withdrawnAt: number | null }> {
   const booking = await requireBooking(db, bookingId);
   
@@ -1753,7 +1766,7 @@ export async function openDispute(
   walletAddress: string,
   reason: DisputeReason,
   adapter: EscrowAdapter = defaultEscrowAdapter,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
   /** Issue #22: a free-text note the opener attaches to the dispute (may be empty). */
   note: string = "",
   /** Issue #22: a SHA-256 hex evidence hash the opener attests to (64 lowercase hex chars, or ""). */
@@ -1983,6 +1996,7 @@ async function requireBalancePayable(db: Db, booking: BookingRow, now: number, a
 }
 
 export interface BuildBalancePaymentDeps extends BuildPaymentDeps {
+  clock?: Clock;
   now?: number;
   /** Overrides how the USDC asset is resolved -- defaults to the real,
    * cached anchor lookup (`anchor/usdc.ts`), same seam `holdSlot` already
@@ -2021,7 +2035,7 @@ export async function buildBalancePayment(
   clientWalletAddress: string,
   deps: BuildBalancePaymentDeps = {},
 ): Promise<BuildBalancePaymentResult> {
-  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const now = deps.now ?? (deps.clock ?? systemClock).nowSeconds();
   const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
   const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
   await requireBalancePayable(db, booking, now, "pay it");
@@ -2107,7 +2121,7 @@ export async function submitBalancePayment(
   clientWalletAddress: string,
   signedXdr: string,
   deps: SubmitPaymentDeps = {},
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<SubmitBalancePaymentResult> {
   const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
   await requireBalancePayable(db, booking, now, "pay it");
@@ -2215,7 +2229,7 @@ export async function updateIntakeAnswers(
   bookingId: string,
   clientWalletAddress: string,
   rawAnswers: unknown,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<IntakeAnswer[]> {
   const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
   if (booking.escrowState !== null || booking.deploySubmittedAt !== null) {
@@ -2247,7 +2261,7 @@ export async function correctInPersonBalance(
   bookingId: string,
   providerWalletAddress: string,
   amount: unknown,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<InPersonBalanceView> {
   if (typeof amount !== "string" || !/^(0|[1-9]\d*)$/.test(amount) || amount.length > 39) {
     throw new InPersonBalanceCorrectionError(
@@ -2351,7 +2365,7 @@ export async function cancelHold(
   db: Db,
   bookingId: string,
   walletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<void> {
   const booking = await getBookingForClient(db, bookingId, walletAddress);
   if (booking.escrowState !== null || booking.deploySubmittedAt !== null) {
@@ -2622,7 +2636,7 @@ export async function getBookingView(
   db: Db,
   bookingId: string,
   walletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<BookingView> {
   const booking = await getBookingForClient(db, bookingId, walletAddress);
   const profile = await getProviderProfileById(db, booking.providerProfileId);
@@ -2823,7 +2837,7 @@ export async function submitSignedTransaction(
   signedXdr: string,
   role: SubmitRole,
   adapter: EscrowAdapter = defaultEscrowAdapter,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<SubmitTransactionResult> {
   const booking = await requireBooking(db, bookingId);
   requireHoldNotDeclined(booking);
@@ -2912,7 +2926,12 @@ export async function submitSignedTransaction(
  */
 const loggedConflictPairs = new Set<string>();
 
-export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = console.error): number {
+export function expireHolds(
+  db: Db,
+  nowOrClock: number | Clock = systemClock,
+  log: (message: string) => void = console.error,
+): number {
+  const now = typeof nowOrClock === "number" ? nowOrClock : nowOrClock.nowSeconds();
   const potentialDoubleSales = listPotentialDoubleSales(db, now);
   for (const risk of potentialDoubleSales) {
     log(
@@ -3110,7 +3129,7 @@ function toBookingListItemBase(
 export async function listBookingsForClient(
   db: Db,
   clientWalletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ClientBookingListItem[]> {
   const rows = await listBookingRowsForClient(db, clientWalletAddress);
   if (rows.length === 0) return [];
@@ -3177,7 +3196,7 @@ export async function listBookingsForClient(
 export async function listBookingsForProvider(
   db: Db,
   providerWalletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderBookingListItem[]> {
   const profile = await getProviderProfileByWallet(db, providerWalletAddress);
   if (!profile) {
@@ -3245,7 +3264,7 @@ export async function getSlotUnbookableReason(
   db: Db,
   providerProfileId: string,
   slotStartsAt: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<SlotUnbookableReason | null> {
   const profile = await getProviderProfileById(db, providerProfileId);
   if (!profile) {
@@ -3359,7 +3378,7 @@ export function computeDepositWeekTotals(
 export async function getProviderDepositWeekTotals(
   db: Db,
   walletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<DepositWeekTotals> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {

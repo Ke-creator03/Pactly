@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
+import { clockFromSeconds, systemClock, type Clock } from "../clock.js";
 import { listBookingRowsForProvider } from "../db/bookings.js";
 import {
   countApprovedProvidersByCategory,
@@ -80,7 +81,11 @@ export interface CreateProviderProfileInput {
   id?: string;
 }
 
-export async function createProviderProfile(db: Db, input: CreateProviderProfileInput): Promise<string> {
+export async function createProviderProfile(
+  db: Db,
+  input: CreateProviderProfileInput,
+  clock: Clock = systemClock,
+): Promise<string> {
   const category = await getCategoryById(db, input.categoryId);
   if (!category) {
     throw new TypeError(`No category exists with id "${input.categoryId}"`);
@@ -101,7 +106,7 @@ export async function createProviderProfile(db: Db, input: CreateProviderProfile
     depositRateBps: input.depositRateBps,
     cancellationWindowHours: input.cancellationWindowHours,
     isApproved: input.isApproved,
-    createdAt: Date.now(),
+    createdAt: clock.nowMs(),
   });
   return id;
 }
@@ -395,7 +400,7 @@ const PUBLIC_SLOTS_WINDOW_SECONDS = 30 * 24 * 60 * 60;
 export function validateAvailabilitySlots(
   slots: number[],
   sessionLengthMinutes: number,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Record<string, unknown> {
   const details: Record<string, unknown> = {};
 
@@ -563,7 +568,7 @@ async function loadCategoryOrThrow(db: Db, categoryId: string, notFound: () => E
 export async function getPublicProviderProfile(
   db: Db,
   id: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
   callerWalletAddress?: string,
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileById(db, id);
@@ -606,7 +611,7 @@ export async function getPublicProviderProfile(
 export async function getOwnProviderProfile(
   db: Db,
   walletAddress: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -659,7 +664,7 @@ export async function updateProviderIntake(
   db: Db,
   walletAddress: string,
   input: UpdateProviderIntakeInput,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -730,7 +735,7 @@ export async function setProviderBookingsPaused(
   db: Db,
   walletAddress: string,
   paused: boolean,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -753,7 +758,7 @@ export async function setProviderBreaks(
   db: Db,
   walletAddress: string,
   rawBreaks: unknown,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -766,8 +771,9 @@ export async function setProviderBreaks(
     workingRangesForSlots(futureStarts, profile.sessionLengthMinutes, profile.timezone),
   );
 
-  await replaceProviderBreaks(db, profile.id, breaks);
-  await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(futureStarts, profile.timezone, breaks), now);
+  const slotClock = clockFromSeconds(now);
+  await replaceProviderBreaks(db, profile.id, breaks, slotClock);
+  await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(futureStarts, profile.timezone, breaks), now, slotClock);
   return getOwnProviderProfile(db, walletAddress, now);
 }
 
@@ -781,7 +787,7 @@ export async function updateProviderTimezone(
   db: Db,
   walletAddress: string,
   timezone: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -810,7 +816,7 @@ export async function updateProviderAvailability(
   db: Db,
   walletAddress: string,
   input: UpdateProviderAvailabilityInput,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -914,7 +920,7 @@ export async function updateProviderProfile(
   db: Db,
   walletAddress: string,
   input: ProviderProfileTextInput,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
@@ -972,7 +978,7 @@ export async function suspendProviderProfile(
   id: string,
   reason: string,
   adminWallet: string,
-  now: number = Date.now(),
+  now: number = systemClock.nowMs(),
 ): Promise<ProviderProfileView> {
   const profile = await loadProfileOrThrow(db, id);
   const cleanReason = typeof reason === "string" ? reason.trim() : "";
@@ -1128,7 +1134,7 @@ export async function listDiscoverProviders(
   db: Db,
   categorySlug?: string,
   filters: DiscoverFilters = {},
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ProviderCardView[]> {
   let categoryId: string | undefined;
   if (categorySlug !== undefined) {
@@ -1292,7 +1298,7 @@ export async function suggestProvidersForEmptySearch(
   db: Db,
   filters: DiscoverFilters = {},
   categorySlug?: string,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<EmptySearchSuggestions | undefined> {
   const categories = await listCategoriesWithProviderCounts(db);
   const populated = categories.filter((category) => category.providerCount > 0);

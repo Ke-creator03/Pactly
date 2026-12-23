@@ -14,6 +14,7 @@ import { get, put } from "@vercel/blob";
 import { Hono } from "hono";
 
 import { createApp } from "../backend/src/app.js";
+import { systemClock, type Clock } from "../backend/src/clock.js";
 import { closeDatabase, openDatabase } from "../backend/src/db/client.js";
 import { listCategories } from "../backend/src/db/categories.js";
 import { runRunnerTicksOnce } from "../backend/src/runner.js";
@@ -38,7 +39,7 @@ function requestCanChangeState(method: string | undefined, pathname: string): bo
   return method !== "GET" || pathname.includes("/bookings") || pathname === "/api/health";
 }
 
-export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+export default async function handler(req: IncomingMessage, res: ServerResponse, clock: Clock = systemClock): Promise<void> {
   const rewritten = new URL(req.url ?? "/api", "http://localhost");
   const path = rewritten.searchParams.get("path") ?? "";
   rewritten.searchParams.delete("path");
@@ -62,14 +63,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const database = openDatabase(databasePath);
     try {
       if ((await listCategories(database.db)).length === 0) {
-        await seedDemoData(database.db, "[vercel]");
+        await seedDemoData(database.db, "[vercel]", clock);
       }
       const root = new Hono();
-      root.route("/api", createApp(database.db, { passkeySponsorAvailable: false, walletLoginAvailable: false }));
+      root.route("/api", createApp(database.db, { clock, passkeySponsorAvailable: false, walletLoginAvailable: false }));
       const listen = getRequestListener(async (request) => {
         const url = new URL(request.url);
         if (url.pathname.includes("/bookings") || url.pathname === "/api/health") {
-          await runRunnerTicksOnce(database.db);
+          await runRunnerTicksOnce(database.db, { clock });
         }
         return root.fetch(request);
       });

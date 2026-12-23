@@ -12,6 +12,7 @@
  */
 import { Horizon, TransactionBuilder } from "@stellar/stellar-sdk";
 
+import { clockFromMsFn, systemClock, type Clock } from "../clock.js";
 import { config } from "../config.js";
 import { AmountOutOfRangeError, AnchorQuoteUnavailableError } from "../anchor/errors.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
@@ -166,9 +167,15 @@ function fiatToMinor(decimal: string): bigint | undefined {
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
 }
 
+function resolveCashOutClock(deps: CashOutDeps): Clock {
+  if (deps.now) return clockFromMsFn(deps.now);
+  if (deps.clock) return deps.clock;
+  return systemClock;
+}
+
 function authDeps(deps: CashOutDeps): GetOrRefreshAnchorJwtDeps {
   return {
-    now: deps.now,
+    clock: resolveCashOutClock(deps),
     tomlFetch: deps.tomlFetch ?? deps.fetchImpl,
     sep10Fetch: deps.sep10Fetch ?? deps.fetchImpl,
   };
@@ -288,11 +295,11 @@ export async function startCashOut(
     throw new InvalidCashOutAmountError("Enter an amount greater than zero.");
   }
 
+  const clock = resolveCashOutClock(deps);
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  const nowMs = deps.now?.() ?? Date.now();
-  const nowSeconds = Math.floor(nowMs / 1000);
+  const nowSeconds = clock.nowSeconds();
 
-  const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl });
+  const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl, clock });
   const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl });
   const fiatMinor = fiatToMinor(quote.fiat.amount);
   const minMinor = limits.minAmount ? fiatToMinor(limits.minAmount) : undefined;
@@ -394,7 +401,8 @@ export async function submitCashOut(
   }
 
   const submitted = await submitBalancePaymentTransaction(signedXdr, deps.submitPayment ?? {});
-  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const clock = resolveCashOutClock(deps);
+  const nowSeconds = clock.nowSeconds();
   auditedTransaction(db, (tx) => {
     updateCashOutSync(tx, id, {
       status: "sent",
@@ -436,7 +444,8 @@ export async function pollCashOut(
   try {
     const tx = await fetchSep6Transaction(row.anchorTransactionId, token, { fetchImpl: deps.fetchImpl });
     const status = mapAnchorStatus(row, tx.status);
-    const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+    const clock = resolveCashOutClock(deps);
+    const nowSeconds = clock.nowSeconds();
     auditedTransaction(db, (dbTx) => {
       updateCashOutSync(dbTx, id, {
         anchorStatus: tx.status,

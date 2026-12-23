@@ -8,6 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 
+import { systemClock } from "../clock.js";
 import {
   getReviewByBookingId,
   insertReview,
@@ -73,7 +74,7 @@ export async function createReview(
   bookingId: string,
   walletAddress: string,
   input: CreateReviewInput,
-  now: number = Math.floor(Date.now() / 1000),
+  now: number = systemClock.nowSeconds(),
 ): Promise<ReviewView> {
   const booking = await getBookingForClient(db, bookingId, walletAddress);
 

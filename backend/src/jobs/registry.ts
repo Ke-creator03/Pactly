@@ -8,6 +8,7 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { Clock } from "../clock.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
@@ -58,6 +59,7 @@ export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
 
 export interface JobRegistryDeps {
   db: Db;
+  clock: Clock;
   log: (message: string) => void;
   listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
   reconcilerConfigComplete: () => boolean;
@@ -83,7 +85,7 @@ function definition(name: JobName, intervalMs: number, timeoutMs: number, run: J
  * Trustless Work reconciler (skipped, logged once, while its config is
  * incomplete) and the hold-expiry double-sale sweep. */
 export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
-  const { db, log } = deps;
+  const { db, clock, log } = deps;
   let warnedConfigIncomplete = false;
 
   const reconciler = definition("reconciler", deps.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS, 60_000, async (context) => {
@@ -97,6 +99,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     warnedConfigIncomplete = false;
     const result = await runReconcilerOnce({
       db,
+      clock,
       // The reconciler reads every page from Trustless Work before it
       // writes anything, so checking the lease after each read stops a
       // run that lost its lease before its first write.
@@ -118,8 +121,9 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
-    expireHolds(db, Math.floor(Date.now() / 1000), log);
-    purgeExpiredIdempotencyResponses(db);
+    const nowSeconds = clock.nowSeconds();
+    expireHolds(db, nowSeconds, log);
+    purgeExpiredIdempotencyResponses(db, nowSeconds);
   });
 
   return [reconciler, holdExpiry];

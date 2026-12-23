@@ -5,6 +5,7 @@
  * so unit tests keep constructing it directly.
  */
 import { createApp, type App } from "./app.js";
+import { systemClock, type Clock } from "./clock.js";
 import { config } from "./config.js";
 import { openDatabase, type Db } from "./db/client.js";
 import { listCategories } from "./db/categories.js";
@@ -18,21 +19,21 @@ export interface BootedServer {
 
 let booting: Promise<BootedServer> | undefined;
 
-async function seedIfEmpty(db: Db): Promise<void> {
+async function seedIfEmpty(db: Db, clock: Clock): Promise<void> {
   const existing = await listCategories(db);
   if (existing.length > 0) {
     return;
   }
-  await seedDemoData(db, "[boot]");
+  await seedDemoData(db, "[boot]", clock);
 }
 
-export function boot(): Promise<BootedServer> {
+export function boot(clock: Clock = systemClock): Promise<BootedServer> {
   if (!booting) {
     booting = (async () => {
       const { db } = openDatabase(config.databasePath);
-      await seedIfEmpty(db);
-      startRunner(db);
-      return { db, app: createApp(db) };
+      await seedIfEmpty(db, clock);
+      startRunner(db, { clock });
+      return { db, app: createApp(db, { clock }) };
     })();
   }
   return booting as Promise<BootedServer>;
