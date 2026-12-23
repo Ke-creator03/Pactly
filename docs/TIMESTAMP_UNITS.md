@@ -46,11 +46,16 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `cash_outs` | `created_at` | `createdAt` | **epoch seconds** | When the SEP-6 cash-out was initiated |
 | `cash_outs` | `updated_at` | `updatedAt` | **epoch seconds** | Last update/poll of the cash-out |
 | `cash_outs` | `sent_at` | `sentAt` | **epoch seconds** | When the cash-out USDC payment was confirmed on chain |
+| `anchor_status_transitions` | `created_at` | `createdAt` | **epoch seconds** | When the anchor status transition was recorded |
 | `used_challenge_nonces` | `expires_at` | `expiresAt` | **epoch ms** | SEP-10 challenge timebound maxTime (`maxTime * 1000`) |
 | `used_challenge_nonces` | `used_at` | `usedAt` | **epoch ms** | When the challenge nonce was redeemed |
+| `pactly_sessions` | `created_at` | `createdAt` | **epoch ms** | When the Pactly session was created |
+| `pactly_sessions` | `last_seen_at` | `lastSeenAt` | **epoch ms** | Last authenticated request or token renewal on this session |
+| `pactly_sessions` | `revoked_at` | `revokedAt` | **epoch ms** | When the session was revoked (`null` while active) |
 | `anchor_jwts` | `expires_at` | `expiresAt` | **epoch ms** | Decoded anchor JWT `exp` claim (`exp * 1000`) |
 | `anchor_jwts` | `updated_at` | `updatedAt` | **epoch ms** | When the cached anchor JWT was stored |
 | `event_worker_state` | `updated_at` | `updatedAt` | **epoch ms** | Last time the legacy chain event cursor advanced |
+| `reindex_progress` | `updated_at` | `updatedAt` | **epoch ms** | Last time the escrow re-index checkpoint was written |
 | `processed_events` | `processed_at` | `processedAt` | **epoch ms** | When the chain event was applied |
 | `escrow_processed_events` | `processed_at` | `processedAt` | **epoch ms** | When the reconciled escrow lifecycle action was applied |
 | `escrow_reconciler_watermarks` | `updated_at` | `updatedAt` | **epoch ms** | Last time the per-contract watermark was updated |
@@ -75,6 +80,8 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `jobs` | `last_finished_at` | `lastFinishedAt` | **epoch ms** | Last job run finish |
 | `jobs` | `last_succeeded_at` | `lastSucceededAt` | **epoch ms** | Last successful job run finish |
 | `jobs` | `last_error_at` | `lastErrorAt` | **epoch ms** | Last failed job run finish |
+| `trustless_work_circuit` | `opened_at_ms` | `openedAtMs` | **epoch ms** | When the Trustless Work circuit breaker opened (`null` when closed) |
+| `trustless_work_circuit` | `last_reconcile_at_ms` | `lastReconcileAtMs` | **epoch ms** | Last successful serverless reconciler run timestamp |
 | `custodial_signature_audit` | `signed_at` | `signedAt` | **epoch seconds** | When the server signed a custodial transaction |
 | `wallet_login_failures` | `blocked_until` | `blockedUntil` | **epoch ms** | Rate-limit unblock instant for failed wallet logins |
 | `wallet_login_failures` | `expires_at` | `expiresAt` | **epoch ms** | Failure-bucket reset/cleanup expiry |

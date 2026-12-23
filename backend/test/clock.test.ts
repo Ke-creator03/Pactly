@@ -13,7 +13,6 @@ import { fileURLToPath } from "node:url";
 import { getTableColumns, getTableName, isTable } from "drizzle-orm";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import {
   asEpochMs,
   asEpochSeconds,
@@ -40,7 +39,7 @@ import * as schema from "../src/db/schema.js";
 import { runRunnerTicksOnce } from "../src/runner.js";
 import { holdSlot } from "../src/services/booking.js";
 import { getTryRate, resetRateCacheForTests } from "../src/services/rate.js";
-import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedProviderProfile, sessionJwt } from "./helpers.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND_SRC = resolve(HERE, "../src");
@@ -264,7 +263,7 @@ test("serverless per-request app composition respects each request's injected cl
     );
 
     // Request 1 builds a fresh app (mirroring `api/index.ts`) at t = 0: JWT valid, hold live.
-    const token = await issuePactlyJwt(clientWallet, { clock });
+    const token = await sessionJwt(clientWallet, { clock });
     const appReq1 = createApp(result.db, { clock });
     const res1 = await appReq1.request(`/bookings/${hold.bookingId}`, {
       headers: { authorization: `Bearer ${token}` },
@@ -273,24 +272,25 @@ test("serverless per-request app composition respects each request's injected cl
     const body1 = (await res1.json()) as { serverTime: number };
     assert.equal(body1.serverTime, 1_700_000_000);
 
-    // Request 2 builds a fresh app after advancing clock past hold expiry (> 600s), still inside JWT TTL (3600s).
-    clock.advanceSeconds(601);
+    // Request 2 builds a fresh app after advancing clock past JWT TTL (300s).
+    clock.advanceSeconds(301);
     const appReq2 = createApp(result.db, { clock });
-    const res2 = await appReq2.request(`/bookings/${hold.bookingId}/lock`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    });
-    assert.equal(res2.status, 409);
-    assert.equal(((await res2.json()) as { code: string }).code, "HOLD_EXPIRED");
-
-    // Request 3 builds a fresh app after advancing clock past JWT TTL (3600s).
-    clock.advanceSeconds(3001);
-    const appReq3 = createApp(result.db, { clock });
-    const res3 = await appReq3.request(`/bookings/${hold.bookingId}`, {
+    const res2 = await appReq2.request(`/bookings/${hold.bookingId}`, {
       headers: { authorization: `Bearer ${token}` },
     });
-    assert.equal(res3.status, 401);
-    assert.equal(((await res3.json()) as { code: string }).code, "session_expired");
+    assert.equal(res2.status, 401);
+    assert.equal(((await res2.json()) as { code: string }).code, "session_expired");
+
+    // Request 3 builds a fresh app after advancing clock past hold expiry (> 600s) with a fresh JWT.
+    clock.advanceSeconds(300);
+    const renewedToken = await sessionJwt(clientWallet, { clock });
+    const appReq3 = createApp(result.db, { clock });
+    const res3 = await appReq3.request(`/bookings/${hold.bookingId}/lock`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${renewedToken}`, "content-type": "application/json" },
+    });
+    assert.equal(res3.status, 409);
+    assert.equal(((await res3.json()) as { code: string }).code, "HOLD_EXPIRED");
   } finally {
     closeDatabase(result);
   }
@@ -328,7 +328,10 @@ test("every persisted timestamp column in schema.ts is registered with an explic
     registered.set(key, entry.unit);
   }
 
-  const timestampColumnPattern = /(_at|_deadline|_until|_date)$/;
+  const timestampColumnPattern = /(_at|_at_ms|_deadline|_until|_date)$/;
+  /** Integer columns matching the suffix pattern that are ledger sequence
+   * numbers rather than wall-clock timestamps. */
+  const nonTimestampColumns = new Set(["bookings.escrow_live_until"]);
   const discovered = new Set<string>();
 
   for (const exported of Object.values(schema)) {
@@ -336,8 +339,9 @@ test("every persisted timestamp column in schema.ts is registered with an explic
     const tableName = getTableName(exported);
     const columns = getTableColumns(exported);
     for (const column of Object.values(columns)) {
-      if (column.dataType === "number" && timestampColumnPattern.test(column.name)) {
-        discovered.add(`${tableName}.${column.name}`);
+      const key = `${tableName}.${column.name}`;
+      if (column.dataType === "number" && timestampColumnPattern.test(column.name) && !nonTimestampColumns.has(key)) {
+        discovered.add(key);
       }
     }
   }

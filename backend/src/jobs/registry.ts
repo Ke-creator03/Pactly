@@ -8,9 +8,17 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "../anchor/http.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
+import { pollAnchorTransfersOnce } from "../services/anchorPoller.js";
+import {
+  bindTrustlessWorkCircuit,
+  isTrustlessWorkCircuitBlocking,
+  markReconcileCompleted,
+} from "../escrow/trustless-work/circuit.js";
+import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
@@ -51,11 +59,13 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+export const ANCHOR_POLL_INTERVAL_MS = 15_000;
+export const TTL_KEEPER_INTERVAL_MS = 60_000;
 
 export interface JobRegistryDeps {
   db: Db;
@@ -66,6 +76,18 @@ export interface JobRegistryDeps {
   reconcilerPlatformAddress?: string;
   reconcilerIntervalMs?: number;
   holdExpiryIntervalMs?: number;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  now?: () => number;
+  ttlKeeperIntervalMs?: number;
+  /** Issue #219: whether the booking TTL keeper has what it needs. */
+  ttlKeeperEnabled?: () => boolean;
+  /** One keeper pass (`chain/ttl-keeper.ts`). */
+  runTtlKeeper?: () => Promise<void>;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
 }
 
 function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
@@ -81,14 +103,15 @@ function definition(name: JobName, intervalMs: number, timeoutMs: number, run: J
   };
 }
 
-/** The two ticks the runner always had, unchanged in what they do: the
- * Trustless Work reconciler (skipped, logged once, while its config is
- * incomplete) and the hold-expiry double-sale sweep. */
+/** The runner ticks: the Trustless Work reconciler (skipped, logged once,
+ * while its config is incomplete), the hold-expiry double-sale sweep, and
+ * the anchor poll for open deposits and cash-outs. */
 export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const { db, clock, log } = deps;
   let warnedConfigIncomplete = false;
 
   const reconciler = definition("reconciler", deps.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS, 60_000, async (context) => {
+    bindTrustlessWorkCircuit(db);
     if (!deps.reconcilerConfigComplete()) {
       if (!warnedConfigIncomplete) {
         log("[runner] reconciler tick skipped: Trustless Work config is incomplete (see .env.example)");
@@ -97,6 +120,14 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       return;
     }
     warnedConfigIncomplete = false;
+    if (deps.skipReconcile) {
+      log("[runner] reconciler tick skipped: circuit open or reconcile completed within the minimum interval");
+      return;
+    }
+    if (await isTrustlessWorkCircuitBlocking()) {
+      log("[runner] reconciler tick skipped: Trustless Work circuit is open");
+      return;
+    }
     const result = await runReconcilerOnce({
       db,
       clock,
@@ -109,6 +140,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
         return page;
       },
       log,
+      ...(deps.bookingId !== undefined ? { bookingId: deps.bookingId } : {}),
       ...(deps.reconcilerPlatformAddress !== undefined ? { platformAddress: deps.reconcilerPlatformAddress } : {}),
     });
     if (result.applied > 0 || result.anomalies > 0) {
@@ -117,14 +149,42 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
           `anomalies=${result.anomalies} skipped=${result.skipped}`,
       );
     }
+    await markReconcileCompleted();
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
     const nowSeconds = clock.nowSeconds();
     expireHolds(db, nowSeconds, log);
+    revokeIdlePactlySessions(db, clock.nowMs());
+    purgeRotatedRenewals(db);
     purgeExpiredIdempotencyResponses(db, nowSeconds);
   });
 
-  return [reconciler, holdExpiry];
+  const anchorPoll = definition("anchor-poll", deps.anchorPollIntervalMs ?? ANCHOR_POLL_INTERVAL_MS, 60_000, async (context) => {
+    context.assertLease();
+    await pollAnchorTransfersOnce(db, {
+      clock,
+      ...(deps.anchorFetch ? { fetchImpl: deps.anchorFetch } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  });
+
+
+  let warnedTtlKeeperSkipped = false;
+  // Several ledger reads and transactions per pass: give it a few minutes.
+  const ttlKeeper = definition("ttl-keeper", deps.ttlKeeperIntervalMs ?? TTL_KEEPER_INTERVAL_MS, 5 * 60_000, async (context) => {
+    if (!deps.runTtlKeeper || !deps.ttlKeeperEnabled?.()) {
+      if (!warnedTtlKeeperSkipped) {
+        log("[runner] ttl-keeper tick skipped: native adapter is not selected or operations account is not configured");
+        warnedTtlKeeperSkipped = true;
+      }
+      return;
+    }
+    warnedTtlKeeperSkipped = false;
+    context.assertLease();
+    await deps.runTtlKeeper();
+  });
+
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper];
 }

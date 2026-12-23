@@ -117,6 +117,7 @@ export interface CashOutView {
   reason?: string;
   /** Anchor unreachable on the last poll: show the last known status. */
   stale?: boolean;
+  needsReauth?: boolean;
 }
 
 export interface CashOutDeps extends GetOrRefreshAnchorJwtDeps {
@@ -195,6 +196,7 @@ function toView(row: CashOutRow, extras: { stale?: boolean } = {}): CashOutView 
     sentAt: row.sentAt ?? undefined,
     reason: row.reason ?? undefined,
     stale: extras.stale,
+    needsReauth: row.needsReauth === 1 ? true : undefined,
   };
 }
 
@@ -486,7 +488,7 @@ export async function getCashOut(
   if (!row) {
     throw new CashOutNotFoundError();
   }
-  return pollCashOut(db, walletAddress, id, deps);
+  return toView(row);
 }
 
 export async function listCashOuts(db: Db, walletAddress: string): Promise<CashOutView[]> {

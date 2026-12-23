@@ -167,6 +167,19 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pactly_sessions (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    renewal_hash TEXT NOT NULL UNIQUE,
+    revoked_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS rotated_renewals (
+    renewal_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES pactly_sessions(id)
+  )`,
   `CREATE TABLE IF NOT EXISTS anchor_jwts (
     wallet_address TEXT PRIMARY KEY,
     jwt TEXT NOT NULL,
@@ -176,6 +189,17 @@ const STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS event_worker_state (
     id INTEGER PRIMARY KEY,
     cursor TEXT,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS reindex_progress (
+    id INTEGER PRIMARY KEY,
+    start_ledger INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    cursor TEXT,
+    last_booking_id TEXT,
+    contract_id TEXT NOT NULL,
+    latest_ledger INTEGER NOT NULL,
+    oldest_ledger INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS processed_events (
@@ -237,6 +261,14 @@ const STATEMENTS: readonly string[] = [
     contract_id TEXT PRIMARY KEY,
     last_ledger_seq TEXT NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS trustless_work_circuit (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL,
+    opened_at_ms INTEGER,
+    probe_in_flight INTEGER NOT NULL,
+    last_reconcile_at_ms INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS escrow_dispute_resolutions (
     booking_id TEXT PRIMARY KEY,
@@ -379,6 +411,8 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #237: a wallet's sessions, for the device list.
+  { name: "idx_pactly_sessions_wallet", sql: "ON pactly_sessions(wallet_address)" },
   // Issue #281: one booking's audit trail, and entries by transaction.
   { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
   { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },
@@ -764,6 +798,30 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!hasColumn(sqlite, "bookings", "escrow_live_until")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_live_until INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_extend_tx_hash")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_extend_tx_hash TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_entry_archived")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_entry_archived INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_needs_reauth")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_needs_reauth INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "cash_outs", "needs_reauth")) {
+    sqlite.exec(`ALTER TABLE cash_outs ADD COLUMN needs_reauth INTEGER NOT NULL DEFAULT 0`);
+  }
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS anchor_status_transitions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    previous_status TEXT,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`);
+
   if (!hasColumn(sqlite, "webauthn_challenges", "wallet_contract")) {
     sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN wallet_contract TEXT");
   }

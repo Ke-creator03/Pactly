@@ -7,6 +7,7 @@
  * token. One assertion per wallet, five minutes, no exceptions.
  */
 import "./testConfigEnv.js";
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -78,7 +79,7 @@ async function release(
   assertionToken?: string,
   clock?: Clock,
 ) {
-  const token = await issuePactlyJwt(walletAddress, clock ? { clock } : {});
+  const token = await sessionJwt(walletAddress, clock ? { clock } : {});
   return app.request(`/bookings/${bookingId}/release`, {
     method: "POST",
     headers: {
@@ -104,7 +105,7 @@ test("release refuses a missing, stale, future-skewed, or other-wallet assertion
     assert.equal(((await missing.json()) as { code: string }).code, "ASSERTION_REQUIRED");
 
     // Mint an assertion at t0, then advance the fake clock past its 5-minute TTL.
-    const staleToken = await issueMoneyAssertionToken(seed.providerWalletAddress, { clock });
+    const staleToken = await sessionAssertion(seed.providerWalletAddress, { clock });
     clock.advanceSeconds(MONEY_ASSERTION_TTL_SECONDS + 60);
     const stale = await release(app, seed.bookingId, seed.providerWalletAddress, staleToken, clock);
     assert.equal(stale.status, 403);
@@ -113,19 +114,19 @@ test("release refuses a missing, stale, future-skewed, or other-wallet assertion
     // A clock more than five minutes ahead is a rejection too, not a
     // longer-lived confirmation.
     const futureClock = createFakeClock(clock.nowMs() + (MONEY_ASSERTION_TTL_SECONDS + 60) * 1000);
-    const futureToken = await issueMoneyAssertionToken(seed.providerWalletAddress, { clock: futureClock });
+    const futureToken = await sessionAssertion(seed.providerWalletAddress, { clock: futureClock });
     const future = await release(app, seed.bookingId, seed.providerWalletAddress, futureToken, clock);
     assert.equal(future.status, 403);
     assert.equal(((await future.json()) as { code: string }).code, "ASSERTION_STALE");
 
     // The assertion is for the wallet that owns the action, never just any
     // wallet with a session.
-    const otherWalletToken = await issueMoneyAssertionToken(seed.clientWalletAddress, { clock });
+    const otherWalletToken = await sessionAssertion(seed.clientWalletAddress, { clock });
     const wrongWallet = await release(app, seed.bookingId, seed.providerWalletAddress, otherWalletToken, clock);
     assert.equal(wrongWallet.status, 403);
     assert.equal(((await wrongWallet.json()) as { code: string }).code, "ASSERTION_STALE");
 
-    const freshToken = await issueMoneyAssertionToken(seed.providerWalletAddress, { clock });
+    const freshToken = await sessionAssertion(seed.providerWalletAddress, { clock });
     const accepted = await release(app, seed.bookingId, seed.providerWalletAddress, freshToken, clock);
     assert.equal(accepted.status, 200);
     assert.equal(((await accepted.json()) as { txHash: string }).txHash, "release-tx-hash");
@@ -162,7 +163,7 @@ test("a real WebAuthn assertion minted through /auth/assertion/options + /verify
     const app = createApp(result.db, {
       escrowAdapter: fakeEscrowAdapter({ release: async () => ({ unsignedXdr: "x", txHash: "release-tx-hash" }) }),
     });
-    const sessionToken = await issuePactlyJwt(seed.providerWalletAddress);
+    const sessionToken = await sessionJwt(seed.providerWalletAddress);
     const authHeaders = { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" };
 
     const optionsResponse = await app.request("/auth/assertion/options", {
@@ -212,7 +213,7 @@ test("/auth/assertion/options is 404 PASSKEY_NOT_REGISTERED for a wallet with no
   try {
     const app = createApp(result.db);
     const walletAddress = Keypair.random().publicKey();
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const response = await app.request("/auth/assertion/options", {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

@@ -30,7 +30,6 @@ import {
 } from "./auth/assertion.js";
 import {
   buildPactlyChallenge,
-  issuePactlyJwt,
   verifyPactlyChallenge,
   verifyPactlyJwt,
 } from "./auth/challenge.js";
@@ -56,6 +55,7 @@ import {
   PasskeyKitSubmitError,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { createPactlySession, listPactlySessions, RenewalError, revokePactlySession, rotatePactlySession, touchPactlySession } from "./auth/sessions.js";
 import { classifySponsoredCall, SponsorPolicyError } from "./auth/sponsorPolicy.js";
 import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
@@ -166,7 +166,7 @@ import {
   listClosedDatesForWallet,
   rescheduleLockedBooking,
 } from "./services/availability.js";
-import { EscrowApiError, EscrowConfigError, EscrowRequestError } from "./escrow/trustless-work/errors.js";
+import { EscrowApiError, EscrowCircuitOpenError, EscrowConfigError, EscrowRequestError } from "./escrow/trustless-work/errors.js";
 import { runWithRequestId } from "./audit/requestContext.js";
 import {
   appendAuditEntrySync,
@@ -176,6 +176,11 @@ import {
   listAuditTrailForBooking,
 } from "./db/auditLog.js";
 import { defaultEscrowAdapter } from "./escrow/trustless-work/client.js";
+import {
+  bindTrustlessWorkCircuit,
+  isTrustlessWorkCircuitBlocking,
+  trustlessWorkRetryAfterSeconds,
+} from "./escrow/trustless-work/circuit.js";
 import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
 import type { EscrowAdapter } from "./escrow/interface.js";
@@ -237,7 +242,7 @@ import {
   beginBookingAnchorAuth,
   completeBookingAnchorAuth,
   openLocalDeposit,
-  pollLocalDeposit,
+  readLocalDeposit,
   simulateLocalDeposit,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
@@ -275,6 +280,8 @@ export interface Variables {
    * role-based authorization (admin/provider) is a later story's job, not
    * this one's -- see this story's own Design Notes. */
   walletAddress: string;
+  sessionId: string;
+  db: Db;
 }
 
 export type App = Hono<{ Variables: Variables }>;
@@ -296,7 +303,11 @@ export function createRequirePactlyAuth(clock: Clock) {
     }
     try {
       const result = await verifyPactlyJwt(token, { clock });
+      if (!touchPactlySession(c.get("db"), result.sessionId, result.walletAddress, clock.nowMs())) {
+        return c.json({ code: "unauthorized", message: "Sign in required." }, 401);
+      }
       c.set("walletAddress", result.walletAddress);
+      c.set("sessionId", result.sessionId);
     } catch (error) {
       if (error instanceof PactlyJwtError) {
         // Check if this was specifically an expired token
@@ -465,8 +476,10 @@ export interface CreateAppOptions {
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
-  const app: App = new Hono<{ Variables: Variables }>();
   const clock = options.clock ?? systemClock;
+  bindTrustlessWorkCircuit(db, options.clock);
+  const app: App = new Hono<{ Variables: Variables }>();
+  app.use("*", async (c, next) => { c.set("db", db); await next(); });
   const requireAuth = createRequirePactlyAuth(clock);
   const requireAssertion = createRequireFreshAssertion(clock);
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
@@ -582,8 +595,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const { walletAddress } = await verifyPactlyChallenge(db, transaction, { clock });
-      const token = await issuePactlyJwt(walletAddress, { clock });
-      return c.json({ token, walletAddress });
+      return c.json(await createPactlySession(db, walletAddress, c.req.header("user-agent"), clock.nowMs()));
     } catch (error) {
       if (error instanceof PactlyChallengeExpiredError) {
         return c.json({ code: "challenge_expired", message: error.message }, 401);
@@ -620,7 +632,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "registrationId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const verified = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const session = await createPactlySession(db, verified.walletAddress, c.req.header("user-agent"), clock.nowMs());
       // Fund and open the trustline off the response path -- the user is
       // signed in either way, and `GET /me/account` retries lazily.
       ensureAccountReadyInBackground(db, session.walletAddress, accountReadyDeps);
@@ -649,8 +662,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "loginId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
-      return c.json(session);
+      const verified = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
+      if ("overLimit" in verified) return c.json(verified, 429);
+      return c.json(await createPactlySession(db, verified.walletAddress, c.req.header("user-agent"), clock.nowMs()));
     } catch (error) {
       if (error instanceof PasskeyUnknownError) {
         return c.json({ code: "PASSKEY_UNKNOWN", message: error.message }, 404);
@@ -726,9 +740,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       if (!loginId || !response || typeof response !== "object") {
         return c.json({ code: "invalid_request", message: "A sign-in challenge and assertion are required." }, 400);
       }
-      const session = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
+      const verified = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
         ip, walletLoginDeps);
-      return c.json(session, 201);
+      return c.json(
+        {
+          ...(await createPactlySession(db, verified.walletAddress, c.req.header("user-agent"), clock.nowMs())),
+          contractId: verified.contractId,
+        },
+        201,
+      );
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
         return c.json({ code: "PASSKEY_KIT_ACCOUNT", message: error.message }, 400);
@@ -739,6 +759,37 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       }
       throw error;
     }
+  });
+
+  app.post("/auth/renew", async (c) => {
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = options.rateLimit?.now?.() ?? (options.rateLimit?.clock ?? clock).nowMs();
+    const window = store.hit(`auth-renew:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      return c.json(await rotatePactlySession(db, body?.renewalToken, clock.nowMs()));
+    } catch (error) {
+      if (error instanceof RenewalError) return c.json({ code: "unauthorized", message: error.message }, 401);
+      throw error;
+    }
+  });
+
+  app.post("/auth/sign-out", requireAuth, (c) => {
+    revokePactlySession(db, c.get("sessionId"), c.get("walletAddress"), clock.nowMs());
+    return c.json({ ok: true });
+  });
+
+  app.get("/me/sessions", requireAuth, (c) =>
+    c.json({ sessions: listPactlySessions(db, c.get("walletAddress"), c.get("sessionId")) }));
+
+  app.delete("/me/sessions/:id", requireAuth, (c) => {
+    revokePactlySession(db, c.req.param("id") ?? "", c.get("walletAddress"), clock.nowMs());
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------
@@ -772,6 +823,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       const result = await finishMoneyAssertion(
         db,
         c.get("walletAddress"),
+        c.get("sessionId"),
         { assertionId, response },
         passkeyDeps,
       );
@@ -986,8 +1038,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     const authHeader = c.req.header("authorization");
     if (authHeader?.startsWith("Bearer ")) {
       try {
-        const { walletAddress } = await verifyPactlyJwt(authHeader.slice(7), { clock });
-        callerWalletAddress = walletAddress;
+        const { walletAddress, sessionId } = await verifyPactlyJwt(authHeader.slice(7), { clock });
+        if (touchPactlySession(db, sessionId, walletAddress, clock.nowMs())) callerWalletAddress = walletAddress;
       } catch {
         // Optional auth: malformed or invalid token is simply ignored
       }
@@ -1473,7 +1525,35 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     if (error instanceof EscrowApiError) {
       return { code: "ESCROW_REJECTED", message: "Trustless Work could not process this request.", status: 502 as const };
     }
-    return { code: "ESCROW_UNAVAILABLE", message: "Trustless Work is unavailable right now. Your deposit is untouched.", status: 503 as const };
+    const retryAfterSeconds = error instanceof EscrowCircuitOpenError ? error.retryAfterSeconds : undefined;
+    return {
+      code: "ESCROW_UNAVAILABLE",
+      message: "Trustless Work is unavailable right now. Your deposit is untouched.",
+      status: 503 as const,
+      retryAfterSeconds,
+    };
+  }
+
+  function escrowErrorJson(
+    c: Context<{ Variables: Variables }>,
+    error: EscrowApiError | EscrowRequestError | EscrowConfigError,
+    message?: string,
+  ) {
+    const response = escrowErrorResponse(error);
+    if (response.retryAfterSeconds !== undefined) {
+      c.header("Retry-After", String(response.retryAfterSeconds));
+    }
+    return c.json({ code: response.code, message: message ?? response.message }, response.status);
+  }
+
+  async function rejectIfCircuitOpen(c: Context<{ Variables: Variables }>) {
+    if (!(await isTrustlessWorkCircuitBlocking())) return undefined;
+    const retryAfterSeconds = await trustlessWorkRetryAfterSeconds();
+    c.header("Retry-After", String(retryAfterSeconds));
+    return c.json(
+      { code: "ESCROW_UNAVAILABLE", message: "Trustless Work is unavailable right now. Your deposit is untouched." },
+      503,
+    );
   }
 
   /** Issue #4: "this wallet can't hold the deposit yet" translated into the
@@ -1623,6 +1703,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const body = await c.req.json().catch(() => undefined);
       const rebuild = body?.rebuild === true;
       const anchorQuoteId =
@@ -1680,8 +1762,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         );
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -1694,6 +1775,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await fundDeposit(db, bookingId, escrowAdapter, { clock });
       return c.json({ unsignedXdr: result.unsignedXdr });
     } catch (error) {
@@ -1729,8 +1812,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         return c.json({ code: "DEPOSIT_STATUS_UNAVAILABLE", message: error.message }, 503);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -1756,6 +1838,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       // identical 404 BOOKING_NOT_FOUND every other route gives them,
       // never a 400 that would first confirm the booking exists.
       const { role } = await resolveSubmitRole(db, bookingId, c.get("walletAddress"));
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const body = await c.req.json().catch(() => undefined);
       const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : undefined;
       if (!signedXdr) {
@@ -1774,8 +1858,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         return c.json({ code: "DISPUTE_WINDOW_CLOSED", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -1857,11 +1940,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json(
-          { code: response.code, message: "The chain check failed. The last known booking status is unchanged." },
-          response.status,
-        );
+        return escrowErrorJson(c, error, "The chain check failed. The last known booking status is unchanged.");
       }
       throw error;
     }
@@ -2162,7 +2241,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
-      const result = await pollLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      const result = await readLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2438,6 +2517,8 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await completeAppointment(db, bookingId, c.get("walletAddress"), escrowAdapter);
       return c.json(result);
     } catch (error) {
@@ -2451,8 +2532,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -2485,6 +2565,8 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await approveAppointment(db, bookingId, c.get("walletAddress"), escrowAdapter);
       return c.json(result);
     } catch (error) {
@@ -2498,8 +2580,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -2511,6 +2592,8 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await releaseDeposit(db, bookingId, c.get("walletAddress"), escrowAdapter);
       return c.json(result);
     } catch (error) {
@@ -2524,8 +2607,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -2556,6 +2638,8 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
     const note = typeof body?.note === "string" ? body.note : "";
     const evidenceHash = typeof body?.evidenceHash === "string" ? body.evidenceHash : "";
     try {
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await openDispute(
         db,
         bookingId,
@@ -2587,8 +2671,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }
@@ -2630,6 +2713,8 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
       return c.json({ code: "BOOKING_NOT_FOUND", message: "No booking was found with that id." }, 404);
     }
     try {
+      const blocked = await rejectIfCircuitOpen(c);
+      if (blocked) return blocked;
       const result = await resolveBookingDispute(
         db,
         bookingId,
@@ -2650,8 +2735,7 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError) {
-        const response = escrowErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
+        return escrowErrorJson(c, error);
       }
       throw error;
     }

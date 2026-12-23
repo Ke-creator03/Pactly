@@ -175,11 +175,23 @@ This is what it prints on a fresh clone, right after `cp .env.example .env` (eve
   PACTLY_ADMIN_WALLETS = (not set)
   TRUSTLESS_WORK_PLATFORM_ADDRESS = (not set)
 [demo:reset] Trustless Work variables are incomplete -- discovery, profiles and holding a slot still work; locking, funding, completing, releasing and resolving a deposit will 503 ESCROW_UNAVAILABLE until TRUSTLESS_WORK_API_URL, TRUSTLESS_WORK_API_KEY and TRUSTLESS_WORK_PLATFORM_ADDRESS are all set (see .env.example).
-[demo:reset] if `npm run dev` is already running, restart the backend so it picks up the fresh database.
 [demo:reset] ready
 ```
 
-**If `npm run dev` is already running when you reset, restart the backend afterward.** It still has the old (now-deleted) database file open and keeps reading/writing it, so the freshly seeded data never shows up until it reopens the new one — the command's own last line says so.
+**Stop `npm run dev` before you reset.** A running backend keeps the database file open, so deleting it underneath would leave the backend serving the old data. While the backend is running, the reset refuses, names the backend's pid and changes nothing.
+
+#### Database upkeep
+
+The backend runs SQLite in write-ahead-log mode with a busy timeout, so the runner's background writes and request writes queue for each other instead of failing. It checks the file's integrity at startup and every `PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES` (default 6 h); if the file is damaged it stops with a message naming the restore command. Set `PACTLY_BACKUP_DIR` to have it write a consistent online backup every `PACTLY_BACKUP_INTERVAL_MINUTES` (default 60), keeping the newest `PACTLY_BACKUP_KEEP` (default 24).
+
+```bash
+npm run -w backend db:backup                     # one backup now, safe while the backend is running
+npm run -w backend db:backup -- ./my-copy.sqlite # ...or to a file you name
+npm run -w backend db:check                      # full integrity check of the live database
+npm run -w backend db:restore -- <backup file>   # stop the backend first
+```
+
+`db:restore` first checks the backup's integrity, and refuses a backup written by a newer version. A backup from an older version is migrated forward. The database it replaces is kept beside it as `<name>.before-restore-<time>`.
 
 Running it again is safe: the same categories, providers and slots come back, never duplicated. Set `SEED_PROVIDER_WALLET=G...` and `SEED_ADMIN_WALLET=G...` in `.env` first (see [Wallets and roles](#wallets-and-roles)) so the printed report tells you whether your own provider/admin wallets are actually wired up before you rehearse.
 
@@ -309,7 +321,11 @@ SEP-6 is the local-currency rail. SEP-10/12/38 exist to open that deposit honest
 
 **Applying creates the profile, unapproved.** "List your shop" writes an application *and* an unapproved profile at once, so the applicant's panel opens immediately (with a pending banner) and slots can be set before approval; the marketplace and search already filter on `is_approved`, so nothing leaks. Approval flips one bit. Cost: rejected profiles stay in the table (unlisted) rather than being deleted.
 
-**A stateless deployment on purpose.** The live app runs the whole backend as one Vercel function with SQLite on `/tmp`: a cold start reseeds the demo listings and forgets bookings. That is fine for a judged demo and costs nothing; a persistent database is the first thing to change for real users.
+**One SQLite file in Vercel Blob.** The live app runs the whole backend as one Vercel function (`api/index.ts`). Its state is a single SQLite file stored in Vercel Blob (`pactly/state.sqlite`); only the first deployment seeds the demo listings, and bookings survive cold starts. Each request downloads the file into its own `/tmp` copy, runs, and uploads the copy back only if the request actually changed it, so a read-only request never uploads. The upload is conditional on the file's ETag still matching the downloaded one (`api/storage.ts`), so two overlapping requests cannot overwrite each other:
+- a request that only touched the database is replayed against the newer file;
+- a request that had already called an external service (a submitted transaction, an anchor deposit) is never run twice. Its row changes are recorded next to the database (`pactly/state.sqlite.outcomes/`) and merged into the newer file, and a real conflict is reported to the client as `409 STATE_CONFLICT`.
+
+The client's response is held back until the upload succeeds. A short lease (`pactly/state.sqlite.lease`) makes writing requests take turns, but it is best-effort and never blocks a request for long. A downloaded file that is truncated or not a database is refused with `503`, and nothing is uploaded over it. Cost: every request transfers the whole file, and writes are serialised through one object. That is fine at demo scale; a hosted database is the first thing to change for real users.
 
 ### Technical challenges and how we solved them
 
