@@ -64,7 +64,7 @@ import { classifySigningRequest, SigningPolicyError } from "./custodial/signingP
 import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
-import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
+import { listAdminDecisionAuditPage } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
@@ -104,7 +104,7 @@ import {
   applyAsProvider,
   decideApplication,
   getOwnProviderApplication,
-  listPendingApplications,
+  listPendingApplicationsPage,
   setApplicationAdminNote,
   updateOwnProviderApplication,
 } from "./services/providerApplications.js";
@@ -137,9 +137,9 @@ import {
   getBookingForClientOrProvider,
   getBookingView,
   holdSlot,
-  listBookingsForClient,
-  listBookingsForProvider,
-  listOpenDisputes,
+  listBookingsForClientPage,
+  listBookingsForProviderPage,
+  listOpenDisputesPage,
   lockDeposit,
   markArrived,
   markBalancePaidCash,
@@ -195,8 +195,15 @@ import { config } from "./config.js";
 import { corsAllowlist } from "./http/cors.js";
 import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
 import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
+import {
+  InvalidPaginationError,
+  decodeCursor,
+  encodeCursor,
+  isTimestampIdCursorKey,
+  parsePaginationParams,
+} from "./http/pagination.js";
 import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
-import { listEscrowEventsForParties } from "./db/escrowEvents.js";
+import { listEscrowEventsForWalletPage } from "./db/escrowEvents.js";
 
 import {
   claimEscrowReconcileSync,
@@ -261,7 +268,7 @@ import {
   InvalidReportReasonError,
   ReportRateLimitError,
   ShopNotFoundError,
-  getShopReportsForAdmin,
+  getShopReportsForAdminPage,
   submitShopReport,
 } from "./services/shopReports.js";
 import {
@@ -552,6 +559,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   // failure none of them anticipated -- still the same envelope, never
   // Hono's own default plain-text 500.
   app.onError((error, c) => {
+    if (error instanceof InvalidPaginationError) {
+      return c.json({ code: error.code, message: error.message }, 400);
+    }
     console.error("[app] unhandled error", error);
     return c.json({ code: "internal_error", message: "Something went wrong. Please try again." }, 500);
   });
@@ -2310,31 +2320,33 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
   // a caller to substitute someone else's for.
   // ---------------------------------------------------------------------
 
-  /** "My bookings": every booking the caller's own wallet is the client on,
-   * across every provider, ordered by appointment date (AC2). An empty
-   * list is a plain `200` with `bookings: []` -- the "No bookings yet."
-   * empty state is the frontend's own job, not an error case here. */
+  /** "My bookings": paginated bookings the caller's own wallet is the client
+   * on, across every provider, ordered by appointment date (AC2, issue #332).
+   * Returns `{ items, nextCursor }` (and keeps `bookings` for compatibility). */
   app.get("/me/bookings", requireAuth, async (c) => {
-    const bookingsList = await listBookingsForClient(db, c.get("walletAddress"), clock.nowSeconds());
-    return c.json({ bookings: bookingsList });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const page = await listBookingsForClientPage(db, c.get("walletAddress"), pagination, clock.nowSeconds());
+    return c.json({ items: page.items, nextCursor: page.nextCursor, bookings: page.items });
   });
 
-  /** Issue #31: the signed-in wallet's own escrow timeline, newest first.
-   * Only bookings where the wallet is a client or the provider are read -- a
-   * stranger to a booking sees no events for it. */
+  /** Issue #31 / #332: the signed-in wallet's own escrow timeline, newest first,
+   * cursor-paginated. Only bookings where the wallet is a client or the
+   * provider are read -- a stranger to a booking sees no events for it. */
   app.get("/me/events", requireAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
-    const now = clock.nowSeconds();
-    const clientBookings = await listBookingsForClient(db, walletAddress, now);
-    let providerBookings: Array<{ id: string }> = [];
-    try {
-      providerBookings = await listBookingsForProvider(db, walletAddress, now);
-    } catch (error) {
-      if (!(error instanceof NotAProviderError)) throw error;
-    }
-    const bookingIds = [...new Set([...clientBookings, ...providerBookings].map((booking) => booking.id))];
-    const events = await listEscrowEventsForParties(db, walletAddress, bookingIds);
-    return c.json({ events });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const scope = `me:events:${walletAddress}`;
+    const after = pagination.cursor
+      ? decodeCursor(pagination.cursor, scope, isTimestampIdCursorKey)
+      : undefined;
+    const { rows, hasMore } = await listEscrowEventsForWalletPage(db, walletAddress, {
+      limit: pagination.limit,
+      after,
+    });
+    const last = rows.at(-1);
+    const nextCursor =
+      hasMore && last ? encodeCursor(scope, { ts: last.createdAt, id: last.id }) : null;
+    return c.json({ items: rows, nextCursor, events: rows });
   });
 
   /** Issue #67: the signed-in shop downloads its own bookings as CSV for a
@@ -2373,10 +2385,11 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
    * never hides the bookings below it. */
   app.get("/me/provider/bookings", requireAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
     try {
-      const bookingsList = await listBookingsForProvider(db, walletAddress, clock.nowSeconds());
+      const page = await listBookingsForProviderPage(db, walletAddress, pagination, clock.nowSeconds());
       const trustline = await getProviderTrustlineStatus(walletAddress, usdcTrustlineDeps);
-      return c.json({ bookings: bookingsList, trustline });
+      return c.json({ items: page.items, nextCursor: page.nextCursor, bookings: page.items, trustline });
     } catch (error) {
       if (error instanceof NotAProviderError) {
         return c.json({ code: "NOT_A_PROVIDER", message: error.message }, 404);
@@ -2786,8 +2799,9 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
    * view this, whether or not it is also the dispute resolver -- only
    * `/admin/bookings/:id/resolve` itself needs that stricter check. */
   app.get("/admin/disputes", requireAuth, requireAdmin, async (c) => {
-    const disputes = await listOpenDisputes(db);
-    return c.json({ disputes });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const page = await listOpenDisputesPage(db, pagination);
+    return c.json({ items: page.items, nextCursor: page.nextCursor, disputes: page.items });
   });
 
   // ---------------------------------------------------------------------
@@ -2796,12 +2810,25 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
   // ---------------------------------------------------------------------
 
   app.get("/admin/applications", requireAuth, requireAdmin, async (c) => {
-    return c.json({ applications: await listPendingApplications(db) });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const page = await listPendingApplicationsPage(db, pagination);
+    return c.json({ items: page.items, nextCursor: page.nextCursor, applications: page.items });
   });
 
   app.get("/admin/audit", requireAuth, requireAdmin, async (c) => {
-    const rows = await listAdminDecisionAudit(db);
-    return c.json({ audit: rows });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const scope = "admin:audit";
+    const after = pagination.cursor
+      ? decodeCursor(pagination.cursor, scope, isTimestampIdCursorKey)
+      : undefined;
+    const { rows, hasMore } = await listAdminDecisionAuditPage(db, {
+      limit: pagination.limit,
+      after,
+    });
+    const last = rows.at(-1);
+    const nextCursor =
+      hasMore && last ? encodeCursor(scope, { ts: last.decidedAt, id: last.id }) : null;
+    return c.json({ items: rows, nextCursor, audit: rows });
   });
 
   /** The newest link of the audit chain. Noting it down somewhere outside this
@@ -3341,10 +3368,11 @@ app.get("/bookings/:id/ics", requireAuth, async (c) => {
     return c.json({ shops });
   });
 
-  /** Admins list all shop reports, newest first. */
+  /** Admins list all shop reports, newest first, cursor-paginated. */
   app.get("/admin/shop-reports", requireAuth, requireAdmin, async (c) => {
-    const reports = await getShopReportsForAdmin(db);
-    return c.json({ reports });
+    const pagination = parsePaginationParams(c.req.query("limit"), c.req.query("cursor"));
+    const page = await getShopReportsForAdminPage(db, pagination);
+    return c.json({ items: page.items, nextCursor: page.nextCursor, reports: page.items });
   });
 
   /** Story 3.8: get the private note on a booking. Visible only to the

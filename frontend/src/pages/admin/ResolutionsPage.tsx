@@ -286,7 +286,7 @@ export function ResolutionsPage() {
     );
   }
 
-  const disputes = disputesQuery.data?.disputes ?? [];
+  const disputes = disputesQuery.items;
 
   return (
     <div className="page">
@@ -321,6 +321,19 @@ export function ResolutionsPage() {
               onUnauthorized={handleUnauthorized}
             />
           ))}
+        </div>
+      )}
+
+      {disputesQuery.hasNextPage && (
+        <div style={{ marginTop: "var(--space-6)", display: "flex", justifyContent: "center" }}>
+          <button
+            type="button"
+            className="button-ghost"
+            disabled={disputesQuery.isFetchingNextPage}
+            onClick={() => void disputesQuery.fetchNextPage()}
+          >
+            {disputesQuery.isFetchingNextPage ? "Loading more…" : "Load more"}
+          </button>
         </div>
       )}
     </div>

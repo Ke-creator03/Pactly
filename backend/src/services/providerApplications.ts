@@ -25,10 +25,18 @@ import {
   getProviderApplicationById,
   insertProviderApplication,
   listPendingProviderApplications,
+  listPendingProviderApplicationsPage,
   setPendingProviderApplicationAdminNoteSync,
   updatePendingProviderApplication,
   type ProviderApplicationRow,
 } from "../db/providerApplications.js";
+import {
+  decodeCursor,
+  encodeCursor,
+  isTimestampIdCursorKey,
+  type PaginatedResult,
+  type PaginationParams,
+} from "../http/pagination.js";
 import {
   getProviderProfileByWallet,
   insertProviderProfile,
@@ -424,6 +432,30 @@ export async function listPendingApplications(db: Db): Promise<AdminProviderAppl
     views.push(await buildAdminView(db, row));
   }
   return views;
+}
+
+/** Issue #332: bounded, cursor-paginated read of pending applications, oldest
+ * first (`created_at ASC, id ASC`). */
+export async function listPendingApplicationsPage(
+  db: Db,
+  pagination: PaginationParams,
+): Promise<PaginatedResult<AdminProviderApplicationView>> {
+  const scope = "admin:applications";
+  const after = pagination.cursor
+    ? decodeCursor(pagination.cursor, scope, isTimestampIdCursorKey)
+    : undefined;
+  const { rows, hasMore } = await listPendingProviderApplicationsPage(db, {
+    limit: pagination.limit,
+    after,
+  });
+  const items: AdminProviderApplicationView[] = [];
+  for (const row of rows) {
+    items.push(await buildAdminView(db, row));
+  }
+  const last = rows.at(-1);
+  const nextCursor =
+    hasMore && last ? encodeCursor(scope, { ts: last.createdAt, id: last.id }) : null;
+  return { items, nextCursor };
 }
 
 export type ProviderApplicationOutcome = "approve" | "reject";
