@@ -167,7 +167,10 @@ export async function listWeeklyPatternSlotsByProvider(
     .where(and(
       inArray(availabilitySlots.providerProfileId, providerProfileIds),
       gt(availabilitySlots.startsAt, now),
-      lte(availabilitySlots.startsAt, now + 7 * 24 * 60 * 60),
+      // Fetch an extra day in SQL so a shop whose local 7-day window crosses a
+      // fall-back transition (7 * 86,400 + 3,600s) is never truncated before
+      // `profile.ts` trims each shop to its own shop-local 7-day calendar window.
+      lte(availabilitySlots.startsAt, now + 8 * 24 * 60 * 60),
       isNull(availabilitySlots.withdrawnAt),
     ))
     .orderBy(asc(availabilitySlots.providerProfileId), asc(availabilitySlots.startsAt));

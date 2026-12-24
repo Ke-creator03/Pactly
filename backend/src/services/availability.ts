@@ -41,7 +41,14 @@ import {
   type BookingView,
 } from "./booking.js";
 import { NotAProviderError } from "./profile.js";
-import { zonedClock } from "./timezone.js";
+import { isWithinBookingWindow } from "./bookingWindow.js";
+import {
+  addLocalDays,
+  localDateToEpochSeconds,
+  localDateWeekday,
+  zonedClock,
+  zonedDateTime,
+} from "./timezone.js";
 
 export { NotAProviderError };
 
@@ -155,6 +162,96 @@ export class WeeklyRangeOverlapError extends Error {
     super(message || formatOverlapErrors(overlaps));
     this.name = "WeeklyRangeOverlapError";
   }
+}
+
+export interface GenerateWeeklySlotsInput {
+  /** Shop's IANA timezone (e.g. `"Europe/Berlin"`, `"Australia/Lord_Howe"`). */
+  timeZone: string;
+  /** Reference instant (UTC epoch seconds); only slots strictly after `nowSeconds` are returned. */
+  nowSeconds: number;
+  /** Number of shop-local calendar days ahead to generate (inclusive of `startDate + days`). */
+  days: number;
+  /** Weekly working hours in the shop's own wall clock. */
+  weeklyRanges: WeeklyTimeRange[];
+  /** Session length in minutes; also the step between consecutive slot starts. */
+  sessionLengthMinutes: number;
+  /** Optional recurring weekly breaks in the shop's own wall clock. */
+  breaks?: ProviderBreak[];
+  /** Optional booking horizon in shop-local calendar days. */
+  maxBookingDaysAhead?: number | null;
+}
+
+/**
+ * Generates concrete UTC epoch-second slot starts from a shop's weekly
+ * wall-clock ranges in the shop's own calendar (`timeZone`), stepping by
+ * local calendar day via {@link addLocalDays} and converting every slot with
+ * {@link localDateToEpochSeconds} rather than UTC weekday arithmetic or
+ * 86,400-second steps (issue #333).
+ *
+ * - **DST spring-forward (gap):** a wall-clock time that does not exist moves
+ *   forward by the transition delta (per {@link localDateToEpochSeconds}); if
+ *   moving it forward collides or overlaps with an earlier kept slot, it is
+ *   deduplicated so generated slots never overlap within `sessionLengthMinutes`.
+ * - **DST fall-back (overlap):** a repeated wall-clock time resolves once to
+ *   its earlier occurrence, generating one slot rather than two.
+ * - Filters breaks and the booking horizon in the same shop-local timezone.
+ */
+export function generateWeeklySlots(input: GenerateWeeklySlotsInput): number[] {
+  const {
+    timeZone,
+    nowSeconds,
+    days,
+    weeklyRanges,
+    sessionLengthMinutes,
+    breaks = [],
+    maxBookingDaysAhead,
+  } = input;
+
+  if (weeklyRanges.length === 0 || sessionLengthMinutes <= 0 || days < 0) {
+    return [];
+  }
+
+  const startLocal = zonedDateTime(nowSeconds, timeZone);
+  const byWeekday = new Map<number, WeeklyTimeRange[]>();
+  for (const range of weeklyRanges) {
+    const list = byWeekday.get(range.weekday) ?? [];
+    list.push(range);
+    byWeekday.set(range.weekday, list);
+  }
+
+  const rawSlots = new Set<number>();
+  for (let offset = 0; offset <= days; offset += 1) {
+    const date = addLocalDays(startLocal, offset);
+    const weekday = localDateWeekday(date);
+    const ranges = byWeekday.get(weekday);
+    if (!ranges) continue;
+    for (const range of ranges) {
+      for (
+        let minute = range.startMinutes;
+        minute + sessionLengthMinutes <= range.endMinutes;
+        minute += sessionLengthMinutes
+      ) {
+        const instant = localDateToEpochSeconds(timeZone, date.year, date.month, date.day, minute);
+        if (instant > nowSeconds && isWithinBookingWindow(instant, nowSeconds, maxBookingDaysAhead, timeZone)) {
+          rawSlots.add(instant);
+        }
+      }
+    }
+  }
+
+  const sorted = [...rawSlots].sort((a, b) => a - b);
+  // Guard against a gap-shifted slot overlapping a neighbouring slot within
+  // one session duration, then exclude any slot falling inside a weekly break.
+  const sessionSeconds = sessionLengthMinutes * 60;
+  const nonOverlapping: number[] = [];
+  for (const startsAt of sorted) {
+    const prev = nonOverlapping.at(-1);
+    if (prev !== undefined && startsAt - prev < sessionSeconds) {
+      continue;
+    }
+    nonOverlapping.push(startsAt);
+  }
+  return filterSlotsOutsideBreaks(nonOverlapping, timeZone, breaks);
 }
 
 

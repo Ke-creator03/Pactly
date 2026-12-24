@@ -45,6 +45,15 @@ import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
 
 import { systemClock, type Clock } from "../clock.js";
 import { config } from "../config.js";
+import {
+  decodeCursor,
+  encodeCursor,
+  isBookingAppointmentCursorKey,
+  isNullableTimestampIdCursorKey,
+  type BookingAppointmentCursorKey,
+  type PaginatedResult,
+  type PaginationParams,
+} from "../http/pagination.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
 import { defaultEscrowAdapter } from "../escrow/trustless-work/client.js";
 import { isTrustlessWorkUnavailable } from "../escrow/trustless-work/circuit.js";
@@ -67,7 +76,9 @@ import {
   insertBooking,
   insertBookingHoldIfSlotFree,
   listBookingRowsForClient,
+  listBookingRowsForClientPage,
   listBookingRowsForProvider,
+  listBookingRowsForProviderPage,
   listBookingRowsForProviderInRange,
   listPotentialDoubleSales,
   listConflictingSlotBookings,
@@ -493,7 +504,7 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
   if (!slot || slot.startsAt <= now) {
     throw new SlotUnavailableError();
   }
-  if (!isWithinBookingWindow(slot.startsAt, now, profile.maxBookingDaysAhead)) {
+  if (!isWithinBookingWindow(slot.startsAt, now, profile.maxBookingDaysAhead, profile.timezone)) {
     throw new SlotUnavailableError();
   }
   // A one-off closure hides the slot from every list; refuse a direct post of
@@ -1925,6 +1936,56 @@ export async function listOpenDisputes(db: Db): Promise<AdminDisputeListItem[]> 
   });
 }
 
+function compareOpenDisputes(
+  a: Pick<AdminDisputeListItem, "openedAt" | "bookingId">,
+  b: Pick<AdminDisputeListItem, "openedAt" | "bookingId">,
+): number {
+  if (a.openedAt !== null && b.openedAt !== null) {
+    if (a.openedAt !== b.openedAt) return b.openedAt - a.openedAt;
+    return a.bookingId.localeCompare(b.bookingId);
+  }
+  if (a.openedAt !== null) return -1;
+  if (b.openedAt !== null) return 1;
+  return a.bookingId.localeCompare(b.bookingId);
+}
+
+/** Issue #332: bounded, cursor-paginated read of open disputes, ordered by
+ * `openedAt DESC NULLS LAST, bookingId ASC`. */
+export async function listOpenDisputesPage(
+  db: Db,
+  pagination: PaginationParams,
+): Promise<PaginatedResult<AdminDisputeListItem>> {
+  const scope = "admin:disputes";
+  const after = pagination.cursor
+    ? decodeCursor(pagination.cursor, scope, isNullableTimestampIdCursorKey)
+    : undefined;
+
+  const all = await listOpenDisputes(db);
+  all.sort(compareOpenDisputes);
+
+  const filtered = after
+    ? all.filter((item) => {
+        if (after.ts !== null) {
+          if (item.openedAt === null) return true;
+          if (item.openedAt < after.ts) return true;
+          if (item.openedAt === after.ts) return item.bookingId > after.id;
+          return false;
+        }
+        return item.openedAt === null && item.bookingId > after.id;
+      })
+    : all;
+
+  const hasMore = filtered.length > pagination.limit;
+  const items = hasMore ? filtered.slice(0, pagination.limit) : filtered;
+  const last = items.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor(scope, { ts: last.openedAt, id: last.bookingId })
+      : null;
+
+  return { items, nextCursor };
+}
+
 // ---------------------------------------------------------------------------
 // Story 3.7: paying the balance before the session. Two independent paths,
 // entirely separate from every escrow write above (AD-3: neither ever
@@ -3130,31 +3191,21 @@ function toBookingListItemBase(
   };
 }
 
-/**
- * `GET /me/bookings`: every booking the caller's own wallet is the client
- * on, across every provider (the spec's own "Always" rule), ordered by
- * appointment date. Isolation rests entirely on
- * {@link listBookingRowsForClient}'s own `WHERE client_wallet_address = ?`
- * -- this function never filters by anything else, so another wallet's rows
- * can never leak in here.
- * 
- * Issue #35: checks and marks client reminders for qualifying bookings.
- */
-export async function listBookingsForClient(
+function bookingAppointmentBucket(slotStartsAt: number | null, anchorNow: number): 0 | 1 | 2 {
+  if (slotStartsAt === null) return 2;
+  return slotStartsAt >= anchorNow ? 0 : 1;
+}
+
+async function hydrateClientBookingRows(
   db: Db,
-  clientWalletAddress: string,
-  now: number = systemClock.nowSeconds(),
+  rows: ReadonlyArray<{ booking: BookingRow; slotStartsAt: number | null }>,
+  now: number,
 ): Promise<ClientBookingListItem[]> {
-  const rows = await listBookingRowsForClient(db, clientWalletAddress);
   if (rows.length === 0) return [];
 
   const lifecycleByBooking = await getEscrowLifecycleForBookings(
     db,
     rows.map((row) => row.booking),
-  );
-  const reviewByBooking = await getReviewsForBookings(
-    db,
-    rows.map((row) => row.booking.id),
   );
   const providerIds = [...new Set(rows.map((row) => row.booking.providerProfileId))];
   const profiles = await Promise.all(providerIds.map((id) => getProviderProfileById(db, id)));
@@ -3184,7 +3235,7 @@ export async function listBookingsForClient(
   }
 
   const stale = await isTrustlessWorkUnavailable();
-  const items: ClientBookingListItem[] = rows.map(({ booking, slotStartsAt }) => {
+  return rows.map(({ booking, slotStartsAt }) => {
     const profile = profileById.get(booking.providerProfileId);
     return {
       ...toBookingListItemBase(booking, slotStartsAt, lifecycleByBooking.get(booking.id), now, remindersShown.has(booking.id), stale),
@@ -3194,30 +3245,14 @@ export async function listBookingsForClient(
       receivingAddress: profile?.walletAddress ?? null,
     };
   });
-  items.sort((a, b) => compareByAppointmentDate(a, b, now));
-  return items;
 }
 
-/**
- * `GET /me/provider/bookings`: every booking against the caller's own
- * provider profile -- resolved from the caller's own wallet, never a
- * caller-supplied id (the same discipline every other `/me/provider` route
- * already follows), so another provider's bookings can never be requested
- * through this function at all. Refuses {@link NotAProviderError} for a
- * wallet with no provider profile.
- * 
- * Issue #35: checks and marks provider reminders for qualifying bookings.
- */
-export async function listBookingsForProvider(
+async function hydrateProviderBookingRows(
   db: Db,
-  providerWalletAddress: string,
-  now: number = systemClock.nowSeconds(),
+  profile: NonNullable<Awaited<ReturnType<typeof getProviderProfileByWallet>>>,
+  rows: ReadonlyArray<{ booking: BookingRow; slotStartsAt: number | null }>,
+  now: number,
 ): Promise<ProviderBookingListItem[]> {
-  const profile = await getProviderProfileByWallet(db, providerWalletAddress);
-  if (!profile) {
-    throw new NotAProviderError();
-  }
-  const rows = await listBookingRowsForProvider(db, profile.id);
   if (rows.length === 0) return [];
 
   const lifecycleByBooking = await getEscrowLifecycleForBookings(
@@ -3252,7 +3287,7 @@ export async function listBookingsForProvider(
   }
 
   const stale = await isTrustlessWorkUnavailable();
-  const items: ProviderBookingListItem[] = rows.map(({ booking, slotStartsAt }) => ({
+  return rows.map(({ booking, slotStartsAt }) => ({
     ...toBookingListItemBase(booking, slotStartsAt, lifecycleByBooking.get(booking.id), now, remindersShown.has(booking.id), stale),
     clientWalletAddress: booking.clientWalletAddress,
     clientEmail: booking.clientEmail ?? null,
@@ -3260,8 +3295,118 @@ export async function listBookingsForProvider(
     inPersonBalance: toInPersonBalanceView(booking),
     receivingAddress: profile.walletAddress,
   }));
-  items.sort((a, b) => compareByAppointmentDate(a, b, now));
+}
+
+/**
+ * `GET /me/bookings`: every booking the caller's own wallet is the client
+ * on, across every provider (the spec's own "Always" rule), ordered by
+ * appointment date. Isolation rests entirely on
+ * {@link listBookingRowsForClient}'s own `WHERE client_wallet_address = ?`
+ * -- this function never filters by anything else, so another wallet's rows
+ * can never leak in here.
+ *
+ * Issue #35: checks and marks client reminders for qualifying bookings.
+ */
+export async function listBookingsForClient(
+  db: Db,
+  clientWalletAddress: string,
+  now: number = systemClock.nowSeconds(),
+): Promise<ClientBookingListItem[]> {
+  const rows = await listBookingRowsForClient(db, clientWalletAddress);
+  const items = await hydrateClientBookingRows(db, rows, now);
+  items.sort((a, b) => compareByAppointmentDate(a, b, now) || a.id.localeCompare(b.id));
   return items;
+}
+
+/** Issue #332: bounded, cursor-paginated read for `GET /me/bookings`. */
+export async function listBookingsForClientPage(
+  db: Db,
+  clientWalletAddress: string,
+  pagination: PaginationParams,
+  now: number = systemClock.nowSeconds(),
+): Promise<PaginatedResult<ClientBookingListItem>> {
+  const scope = `me:bookings:${clientWalletAddress}`;
+  const after = pagination.cursor
+    ? decodeCursor(pagination.cursor, scope, isBookingAppointmentCursorKey)
+    : undefined;
+  const anchorNow = after?.anchorNow ?? now;
+  const { rows, hasMore } = await listBookingRowsForClientPage(db, clientWalletAddress, {
+    limit: pagination.limit,
+    anchorNow,
+    after,
+  });
+  const items = await hydrateClientBookingRows(db, rows, now);
+  const last = items.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor<BookingAppointmentCursorKey>(scope, {
+          bucket: bookingAppointmentBucket(last.slotStartsAt, anchorNow),
+          slotStartsAt: last.slotStartsAt,
+          id: last.id,
+          anchorNow,
+        })
+      : null;
+  return { items, nextCursor };
+}
+
+/**
+ * `GET /me/provider/bookings`: every booking against the caller's own
+ * provider profile -- resolved from the caller's own wallet, never a
+ * caller-supplied id (the same discipline every other `/me/provider` route
+ * already follows), so another provider's bookings can never be requested
+ * through this function at all. Refuses {@link NotAProviderError} for a
+ * wallet with no provider profile.
+ *
+ * Issue #35: checks and marks provider reminders for qualifying bookings.
+ */
+export async function listBookingsForProvider(
+  db: Db,
+  providerWalletAddress: string,
+  now: number = systemClock.nowSeconds(),
+): Promise<ProviderBookingListItem[]> {
+  const profile = await getProviderProfileByWallet(db, providerWalletAddress);
+  if (!profile) {
+    throw new NotAProviderError();
+  }
+  const rows = await listBookingRowsForProvider(db, profile.id);
+  const items = await hydrateProviderBookingRows(db, profile, rows, now);
+  items.sort((a, b) => compareByAppointmentDate(a, b, now) || a.id.localeCompare(b.id));
+  return items;
+}
+
+/** Issue #332: bounded, cursor-paginated read for `GET /me/provider/bookings`. */
+export async function listBookingsForProviderPage(
+  db: Db,
+  providerWalletAddress: string,
+  pagination: PaginationParams,
+  now: number = systemClock.nowSeconds(),
+): Promise<PaginatedResult<ProviderBookingListItem>> {
+  const profile = await getProviderProfileByWallet(db, providerWalletAddress);
+  if (!profile) {
+    throw new NotAProviderError();
+  }
+  const scope = `me:provider:bookings:${profile.id}`;
+  const after = pagination.cursor
+    ? decodeCursor(pagination.cursor, scope, isBookingAppointmentCursorKey)
+    : undefined;
+  const anchorNow = after?.anchorNow ?? now;
+  const { rows, hasMore } = await listBookingRowsForProviderPage(db, profile.id, {
+    limit: pagination.limit,
+    anchorNow,
+    after,
+  });
+  const items = await hydrateProviderBookingRows(db, profile, rows, now);
+  const last = items.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor<BookingAppointmentCursorKey>(scope, {
+          bucket: bookingAppointmentBucket(last.slotStartsAt, anchorNow),
+          slotStartsAt: last.slotStartsAt,
+          id: last.id,
+          anchorNow,
+        })
+      : null;
+  return { items, nextCursor };
 }
 
 export type SlotUnbookableReason = "past" | "too soon" | "buffered" | "held" | "closed" | "paused";

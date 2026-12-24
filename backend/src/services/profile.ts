@@ -52,7 +52,12 @@ import {
 } from "./availability.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
 import { type PublicDayHours, buildPublicHours } from "./publicHours.js";
-import { isValidTimeZone, zonedClock } from "./timezone.js";
+import {
+  DEFAULT_PROVIDER_TIMEZONE,
+  addLocalCalendarDaysInstant,
+  isValidTimeZone,
+  zonedClock,
+} from "./timezone.js";
 import { listProviderBreaks, replaceProviderBreaks } from "../db/providerBreaks.js";
 
 /** Pactly's only supported asset for now (matches `services/booking.ts`'s
@@ -390,17 +395,19 @@ export function validateIntakeAnswers(input: UpdateProviderIntakeInput): Record<
 const SLOT_BOUNDARY_SECONDS = 15 * 60;
 const MAX_FUTURE_SLOTS = 500;
 const MAX_DAYS_AHEAD = 60;
-const PUBLIC_SLOTS_WINDOW_SECONDS = 30 * 24 * 60 * 60;
+const PUBLIC_SLOTS_WINDOW_DAYS = 30;
+const WEEKLY_PATTERN_WINDOW_DAYS = 7;
 
 /** The availability grid's bounds (the spec's I/O matrix): every slot must
- * be in the future, at most 60 days out, on a 15-minute boundary, and not
- * overlap another within `sessionLengthMinutes`; at most 500 slots total.
- * Returns a details object naming the offending values -- empty means
- * valid. */
+ * be in the future, at most 60 shop-local calendar days out, on a 15-minute
+ * boundary, and not overlap another within `sessionLengthMinutes`; at most
+ * 500 slots total. Returns a details object naming the offending values --
+ * empty means valid. */
 export function validateAvailabilitySlots(
   slots: number[],
   sessionLengthMinutes: number,
   now: number = systemClock.nowSeconds(),
+  timeZone: string = DEFAULT_PROVIDER_TIMEZONE,
 ): Record<string, unknown> {
   const details: Record<string, unknown> = {};
 
@@ -408,7 +415,7 @@ export function validateAvailabilitySlots(
     details.count = `At most ${MAX_FUTURE_SLOTS} slots may be saved at once (received ${slots.length}).`;
   }
 
-  const maxStartsAt = now + MAX_DAYS_AHEAD * 24 * 60 * 60;
+  const maxStartsAt = addLocalCalendarDaysInstant(now, MAX_DAYS_AHEAD, timeZone);
   const invalid = slots.filter(
     (slot) =>
       !Number.isInteger(slot) || slot <= now || slot > maxStartsAt || slot % SLOT_BOUNDARY_SECONDS !== 0,
@@ -586,11 +593,12 @@ export async function getPublicProviderProfile(
     throw new ProviderNotFoundError();
   }
   const category = await loadCategoryOrThrow(db, profile.categoryId, () => new ProviderNotFoundError());
+  const publicWindowEnd = addLocalCalendarDaysInstant(now, PUBLIC_SLOTS_WINDOW_DAYS, profile.timezone);
   const offeredStarts = profile.bookingsPaused
     ? []
     : await listOfferedSlots(db, profile.id, {
         now,
-        withinSeconds: PUBLIC_SLOTS_WINDOW_SECONDS,
+        withinSeconds: Math.max(0, publicWindowEnd - now),
         sessionLengthMinutes: profile.sessionLengthMinutes,
         bufferMinutes: profile.bufferMinutes,
       });
@@ -599,7 +607,7 @@ export async function getPublicProviderProfile(
     ? offeredStarts.filter((startsAt) => startsAt >= now + noticeSeconds)
     : offeredStarts;
   visibleStarts = visibleStarts.filter((startsAt) =>
-    isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead),
+    isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead, profile.timezone),
   );
   const reviewRows = await listReviewsForProvider(db, profile.id);
   return buildProviderProfileView(profile, category, visibleStarts, reviewRows.map(toReviewView));
@@ -828,7 +836,7 @@ export async function updateProviderAvailability(
   const isTargetDay = (startsAt: number) =>
     weekday === undefined || zonedClock(startsAt, profile.timezone).weekday === weekday;
   const requested = weekday === undefined ? slots : slots.filter((slot) => Number.isInteger(slot) && isTargetDay(slot));
-  const details = validateAvailabilitySlots(requested, profile.sessionLengthMinutes, now);
+  const details = validateAvailabilitySlots(requested, profile.sessionLengthMinutes, now, profile.timezone);
   if (Object.keys(details).length > 0) {
     throw new InvalidAvailabilitySlotsError(details);
   }
@@ -1185,11 +1193,20 @@ export async function listDiscoverProviders(
   }
 
   const categoryById = new Map(allCategories.map((row) => [row.id, row]));
-  const weeklyPatternSlotsByProvider = await listWeeklyPatternSlotsByProvider(
+  const rawWeeklyPatternSlotsByProvider = await listWeeklyPatternSlotsByProvider(
     db,
     profiles.map((profile) => profile.id),
     now,
   );
+  const weeklyPatternSlotsByProvider = new Map<string, number[]>();
+  for (const profile of profiles) {
+    const raw = rawWeeklyPatternSlotsByProvider.get(profile.id) ?? [];
+    const weekEnd = addLocalCalendarDaysInstant(now, WEEKLY_PATTERN_WINDOW_DAYS, profile.timezone);
+    weeklyPatternSlotsByProvider.set(
+      profile.id,
+      raw.filter((startsAt) => startsAt <= weekEnd),
+    );
+  }
   const earliestSlotsByProvider = await listEarliestOfferedSlotsByProvider(
     db,
     profiles.map((profile) => ({
@@ -1210,7 +1227,7 @@ export async function listDiscoverProviders(
       earliestSlotsByProvider.set(
         profile.id,
         slots.filter((startsAt) =>
-          isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead),
+          isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead, profile.timezone),
         ),
       );
     }
