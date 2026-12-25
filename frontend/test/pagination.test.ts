@@ -6,6 +6,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { buildPaginatedPath, mergePaginatedPages, replaceFirstPage, type PaginatedPage } from "../src/lib/pagination.ts";
+import { queryKeys } from "../src/api/keys.ts";
+import { isSessionScopedKey } from "../src/session/sessionState.ts";
 
 interface Row {
   id: string;
@@ -113,4 +115,21 @@ test("replaceFirstPage updates only page 1 on poll while preserving loaded pages
   // When only one page was loaded, replaceFirstPage replaces it cleanly.
   const single = replaceFirstPage([loadedPages[0]!], polledFirstPage);
   assert.deepEqual(single, [polledFirstPage]);
+});
+
+test("paginated query keys extend base resource keys and remain session-scoped", () => {
+  const wallet = "CWALLET123";
+  const cases = [
+    [queryKeys.me.bookings(wallet), queryKeys.me.bookings(wallet, 25)],
+    [queryKeys.me.events(wallet), queryKeys.me.events(wallet, 25)],
+    [queryKeys.me.providerBookings(wallet), queryKeys.me.providerBookings(wallet, 25)],
+    [queryKeys.admin.disputes(wallet), queryKeys.admin.disputes(wallet, 25)],
+    [queryKeys.admin.applications(wallet), queryKeys.admin.applications(wallet, 25)],
+  ] as const;
+
+  for (const [base, paginated] of cases) {
+    assert.deepEqual(paginated.slice(0, base.length), base);
+    assert.equal(paginated.at(-1), 25);
+    assert.equal(isSessionScopedKey(paginated, wallet), true);
+  }
 });

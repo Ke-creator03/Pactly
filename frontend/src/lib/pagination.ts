@@ -3,6 +3,14 @@
  * TanStack Query hook and exercised directly in `frontend/test/pagination.test.ts`.
  */
 
+export const DEFAULT_LIST_PAGE_LIMIT = 50;
+
+export interface PaginatedListOptions {
+  limit?: number;
+  /** Set `0` to disable background first-page polling (used on booking lists). */
+  pollIntervalMs?: number;
+}
+
 export interface PaginatedPage<T> {
   items: T[];
   nextCursor: string | null;
