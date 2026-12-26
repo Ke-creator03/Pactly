@@ -116,8 +116,43 @@ test("starts and serves /health when declared-but-empty variables are empty", as
   }
 });
 
-test("issue #267: refuses to start in production without a field-encryption key", async () => {
-  const env = { ...baseEnv(await freePort()), NODE_ENV: "production" };
+test("issue #267: starts in production without a field-encryption key, warning loudly", async () => {
+  const port = await freePort();
+  const env = { ...baseEnv(port), NODE_ENV: "production" };
+  const child = startBackend(env);
+  let stderr = "";
+  let stdout = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  child.stdout.on("data", (chunk) => (stdout += chunk));
+  const exited = new Promise<number | null>((done) => child.on("exit", done));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      (async () => {
+        while (!stdout.includes("listening")) {
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        return "listening" as const;
+      })(),
+      exited.then(() => "exited" as const),
+      new Promise<"timeout">((done) => {
+        timer = setTimeout(() => done("timeout"), 15_000);
+      }),
+    ]);
+    assert.equal(outcome, "listening", `backend did not start; stderr: ${stderr}`);
+    assert.match(stderr + stdout, /WARNING: FIELD_ENCRYPTION_KEYS/);
+    assert.match(stderr + stdout, /field encryption is DISABLED/);
+    const response = await fetch(`http://localhost:${port}/health`);
+    assert.equal(response.status, 200);
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+    await exited;
+  }
+});
+
+test("issue #267: refuses to start with a malformed field-encryption key", async () => {
+  const env = { ...baseEnv(await freePort()), NODE_ENV: "production", FIELD_ENCRYPTION_KEYS: "not-a-versioned-key" };
   const child = startBackend(env);
   let stderr = "";
   child.stderr.on("data", (chunk) => (stderr += chunk));

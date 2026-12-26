@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 import {
   FIELD_CONTEXTS,
   FieldDecryptionError,
+  createDisabledFieldCrypto,
   createFieldCrypto,
   fieldValueKeyVersion,
   isEncryptedFieldValue,
@@ -264,4 +265,23 @@ test("key rotation re-encrypts under the new version and rehashes email", async 
   } finally {
     closeDatabase(result);
   }
+});
+
+test("issue #267: disabled field encryption is plaintext passthrough", () => {
+  const disabled = createDisabledFieldCrypto();
+  assert.equal(disabled.currentVersion, 0);
+  assert.deepEqual(disabled.versions, []);
+  assert.equal(disabled.encrypt("client@example.com", FIELD_CONTEXTS.clientEmail), "client@example.com");
+  assert.equal(disabled.decrypt("client@example.com", FIELD_CONTEXTS.clientEmail), "client@example.com");
+  assert.equal(disabled.encryptNullable(null, FIELD_CONTEXTS.clientEmail), null);
+  assert.equal(disabled.decryptNullable(null, FIELD_CONTEXTS.clientEmail), null);
+  // A value encrypted under a real key cannot be read while disabled.
+  const keyed = createFieldCrypto(new Map([[1, KEY_V1]]));
+  const ciphertext = keyed.encrypt("client@example.com", FIELD_CONTEXTS.clientEmail);
+  assert.throws(() => disabled.decrypt(ciphertext, FIELD_CONTEXTS.clientEmail), FieldDecryptionError);
+  // Equality hash stays stable and distinguishable from the keyed form.
+  const hash = disabled.hashForEquality("client@example.com", FIELD_CONTEXTS.clientEmail);
+  assert.match(hash, /^h1:k0:[0-9a-f]{64}$/);
+  assert.equal(hash, disabled.hashForEquality("client@example.com", FIELD_CONTEXTS.clientEmail));
+  assert.notEqual(hash, keyed.hashForEquality("client@example.com", FIELD_CONTEXTS.clientEmail));
 });

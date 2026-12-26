@@ -21,6 +21,10 @@ import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 import { runPurge } from "./purge.js";
+import { config } from "../config.js";
+import { processNotifications } from "../notifications/job.js";
+import { createLogTransport, createWebhookTransport } from "../notifications/transports.js";
+import type { NotificationTransport } from "../notifications/types.js";
 import { reconcilePendingPaymentsOnce, type PaymentReconcilerDeps } from "../services/paymentReconciler.js";
 
 /** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
@@ -72,7 +76,7 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "event-worker", "native-reconciler", "purge", "payment-reconciler"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "event-worker", "native-reconciler", "purge", "payment-reconciler", "notifications"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
@@ -85,6 +89,15 @@ export const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
 /** Issue #266: auth-row purge + booking retention. Six-hourly is plenty
  * for day-scale retention periods and keeps the batch deletes rare. */
 export const PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Issue #278: how often due notifications are delivered. */
+export const NOTIFICATION_INTERVAL_MS = 10_000;
+
+function defaultNotificationTransport(): NotificationTransport {
+  if (config.notificationWebhookUrl) {
+    return createWebhookTransport({ url: config.notificationWebhookUrl, secret: config.notificationWebhookSecret });
+  }
+  return createLogTransport();
+}
 export const PAYMENT_RECONCILER_INTERVAL_MS = 15_000;
 
 export interface JobRegistryDeps {
@@ -114,6 +127,10 @@ export interface JobRegistryDeps {
   nativeContractId?: string;
   runEventWorker?: () => Promise<void>;
   runNativeReconciler?: () => Promise<void>;
+  notificationIntervalMs?: number;
+  /** Issue #278: where notifications are delivered (default: the signed
+   * webhook when configured, otherwise the log). */
+  notificationTransport?: NotificationTransport;
   paymentReconcilerIntervalMs?: number;
   paymentReconcilerDeps?: Pick<PaymentReconcilerDeps, "getTransaction" | "resolveUsdcAsset">;
   runPaymentReconciler?: () => Promise<void>;
@@ -273,5 +290,18 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     },
   );
 
-  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, eventWorker, nativeReconciler, purge, paymentReconciler];
+
+  // Issue #278: one instance at a time holds this lease, so a due
+  // notification is never claimed by two runners at once.
+  const notificationsJob = definition(
+    "notifications",
+    deps.notificationIntervalMs ?? NOTIFICATION_INTERVAL_MS,
+    60_000,
+    async (context) => {
+      context.assertLease();
+      await processNotifications(db, deps.notificationTransport ?? defaultNotificationTransport(), { log });
+    },
+  );
+
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, eventWorker, nativeReconciler, purge, paymentReconciler, notificationsJob];
 }

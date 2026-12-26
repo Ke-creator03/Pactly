@@ -311,6 +311,35 @@ export type DisputeReason = (typeof DISPUTE_REASONS)[number];
 export const DISPUTE_OPENER_ROLES = ["client", "provider"] as const;
 export type DisputeOpenerRole = (typeof DISPUTE_OPENER_ROLES)[number];
 
+/** Issue #347: a weekly series of appointments. Each occurrence is an
+ * ordinary `bookings` row whose `seriesId` points here; the series itself
+ * counts as one open hold against the per-wallet cap. */
+export const SERIES_STATES = ["held", "locked", "expired", "cancelled"] as const;
+export type SeriesState = (typeof SERIES_STATES)[number];
+
+export const bookingSeries = sqliteTable("booking_series", {
+  id: text("id").primaryKey(),
+  providerProfileId: text("provider_profile_id")
+    .notNull()
+    .references(() => providerProfiles.id),
+  clientWalletAddress: text("client_wallet_address").notNull(),
+  clientEmail: text("client_email"),
+  /** The shop's IANA zone at hold time; every recurrence keeps this local
+   * wall-clock start time across DST changes. */
+  timezone: text("timezone").notNull(),
+  /** Weekly interval in weeks (currently always 1; kept as a rule value). */
+  intervalWeeks: integer("interval_weeks").notNull().default(1),
+  occurrenceCount: integer("occurrence_count").notNull(),
+  /** UTC epoch seconds of the first occurrence. */
+  firstStartsAt: integer("first_starts_at").notNull(),
+  state: text("state", { enum: SERIES_STATES }).notNull().default("held"),
+  /** Shared hold expiry -- every occurrence of the series expires together. */
+  holdExpiresAt: integer("hold_expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export type BookingSeriesRow = typeof bookingSeries.$inferSelect;
+
 export const bookings = sqliteTable("bookings", {
   id: text("id").primaryKey(),
   providerProfileId: text("provider_profile_id")
@@ -408,6 +437,8 @@ export const bookings = sqliteTable("bookings", {
   /** Issue #359: the staff member this booking is with; null for the shop's
    * default calendar (every booking made before staff existed). */
   staffId: text("staff_id").references(() => shopStaff.id),
+  /** Issue #347: the booking series this occurrence belongs to, if any. */
+  seriesId: text("series_id").references(() => bookingSeries.id),
   /**
    * Story 3.4 (AD-13): the hold's own 10-minute expiry, UTC epoch seconds.
    * `null` for a pre-3.4 booking. Once this passes with `escrowState` still
@@ -624,6 +655,11 @@ export const bookings = sqliteTable("bookings", {
    * count -- set when a dispute whose reason is `provider-cancel` is first
    * recorded. A client's cancelling never sets it. */
   providerCancellationCountedAt: integer("provider_cancellation_counted_at"),
+  /** Issue #246: UTC epoch seconds when the reconciler confirmed funding for
+   * this booking while another booking already held its slot. A conflicted
+   * booking is left out of the shop's schedule and listed in the admin
+   * queue instead. `null` for every ordinary booking. */
+  conflictedAt: integer("conflicted_at"),
 
   /**
    * Story: Mark client arrived -- the shop marks when a client walks in for
@@ -717,6 +753,20 @@ export const reviewReports = sqliteTable("review_reports", {
   reason: text("reason").notNull(),
   createdAt: integer("created_at").notNull(),
 }, (table) => [unique().on(table.reviewId, table.reportedByWallet)]);
+
+/** Issue #360: the exact origins (scheme + host) a shop lets frame its
+ * embeddable booking widget. No row means nobody may frame it. */
+export const shopEmbedOrigins = sqliteTable(
+  "shop_embed_origins",
+  {
+    providerProfileId: text("provider_profile_id")
+      .notNull()
+      .references(() => providerProfiles.id),
+    origin: text("origin").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.providerProfileId, table.origin] })],
+);
 
 /**
  * Issue #1 (Story 2.3): one row per SEP-6 cash-out a provider starts. The
@@ -959,7 +1009,12 @@ export const escrowReconcilerWatermarks = sqliteTable("escrow_reconciler_waterma
   updatedAt: integer("updated_at").notNull(),
 });
 
-export const DISPUTE_OUTCOMES = ["refund-client", "pay-provider"] as const;
+/** Issue #245: `"split"` pays part of the deposit to each side; the two
+ * amounts live on `escrowDisputeResolutions` below and must sum to the
+ * deposit. A split is recorded as the existing `released` escrow state: the
+ * provider received a share, so it follows the released rules everywhere
+ * `TERMINAL_ESCROW_STATES` is used. */
+export const DISPUTE_OUTCOMES = ["refund-client", "pay-provider", "split"] as const;
 export type DisputeOutcome = (typeof DISPUTE_OUTCOMES)[number];
 
 /**
@@ -978,6 +1033,10 @@ export const escrowDisputeResolutions = sqliteTable("escrow_dispute_resolutions"
   bookingId: text("booking_id").primaryKey(),
   contractId: text("contract_id").notNull(),
   outcome: text("outcome", { enum: DISPUTE_OUTCOMES }).notNull(),
+  /** Issue #245: the two sides of a `"split"` decision, as integer strings
+   * in smallest units. Both `null` for the two full-amount outcomes. */
+  clientAmount: text("client_amount"),
+  providerAmount: text("provider_amount"),
   /** The unsigned resolve-dispute transaction's own hash -- the hash the
    * signed transaction lands with once submitted, so this row names exactly
    * the allocation Pactly signed. */
@@ -1087,7 +1146,16 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
 ]);
 
-export const ADMIN_DECISION_ACTIONS = ["approve-application", "reject-application", "resolve-dispute"] as const;
+export const ADMIN_DECISION_ACTIONS = [
+  "approve-application",
+  "reject-application",
+  "resolve-dispute",
+  "reconcile-booking",
+  "recheck-submission",
+  "release-hold",
+  /** Issue #248: an admin acknowledges an open escrow anomaly with a note. */
+  "acknowledge-anomaly",
+] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
 
 /** An append-only record of every admin decision: who decided, what they did,
@@ -1109,7 +1177,7 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
 export const AUDIT_ROLES = ["client", "provider", "admin", "server", "system"] as const;
 export type AuditRole = (typeof AUDIT_ROLES)[number];
 
-export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category"] as const;
+export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category", "anomaly"] as const;
 export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
 
 /** Every step that moves money, and every admin action, as one hash chain
@@ -1165,7 +1233,58 @@ export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   /** UTC epoch seconds when the dispute was withdrawn by its opener. Null
    * while the dispute is still open. */
   withdrawnAt: integer("withdrawn_at"),
+  /** Issue #247: UTC epoch seconds when the reconciler saw the `disputed`
+   * lifecycle action on chain. `null` means the opening is not yet
+   * confirmed -- it is only ever written by the reconciler, never by the
+   * submit call. */
+  confirmedAt: integer("confirmed_at"),
 });
+
+/** Issue #248: one row per escrow and anomaly kind, so a mismatch the
+ * reconciler keeps seeing is stored once (with a count, first/last seen and
+ * the ledger sequence) instead of logged every 15 seconds. Resolved rows are
+ * kept with a timestamp, never deleted. */
+export const escrowAnomalies = sqliteTable(
+  "escrow_anomalies",
+  {
+    id: text("id").primaryKey(),
+    bookingId: text("booking_id"),
+    contractId: text("contract_id").notNull(),
+    /** One of `ESCROW_ANOMALY_KINDS` (`../escrow/anomalyKinds.ts`). */
+    kind: text("kind").notNull(),
+    reason: text("reason").notNull(),
+    ledgerSeq: text("ledger_seq"),
+    occurrences: integer("occurrences").notNull().default(1),
+    /** UTC epoch milliseconds. */
+    firstSeenAt: integer("first_seen_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+    resolvedAt: integer("resolved_at"),
+    acknowledgedAt: integer("acknowledged_at"),
+    acknowledgedBy: text("acknowledged_by"),
+    note: text("note"),
+  },
+  (table) => [
+    uniqueIndex("idx_escrow_anomalies_contract_kind").on(table.contractId, table.kind),
+    index("idx_escrow_anomalies_open").on(table.resolvedAt, table.lastSeenAt),
+  ],
+);
+
+/** Issue #246: a persisted report of two bookings sharing one slot, so a
+ * restart neither repeats nor loses the report (replaces the in-memory
+ * `loggedConflictPairs` set). */
+export const slotConflictReports = sqliteTable(
+  "slot_conflict_reports",
+  {
+    id: text("id").primaryKey(),
+    slotId: text("slot_id").notNull(),
+    bookingIdA: text("booking_id_a").notNull(),
+    bookingIdB: text("booking_id_b").notNull(),
+    /** UTC epoch seconds. */
+    firstSeenAt: integer("first_seen_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+  },
+  (table) => [uniqueIndex("idx_slot_conflict_reports_pair").on(table.slotId, table.bookingIdA, table.bookingIdB)],
+);
 
 /**
  * Story: saved shops (#73) - a client's personal list of shops they want to
@@ -1284,6 +1403,80 @@ export type EscrowContractDeploymentRow = typeof escrowContractDeployments.$infe
  * `(booking_id, wallet_address)` plus the event's own order, so a party
  * only ever reads rows for their own wallet on bookings they belong to).
  */
+export const streamEvents = sqliteTable("stream_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  bookingId: text("booking_id").notNull(),
+  eventType: text("event_type").notNull(),
+  /** JSON-encoded identifiers + new state only. */
+  state: text("state").notNull(),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+});
+
+export const NOTIFICATION_KINDS = [
+  "deposit_locked",
+  "approval_needed",
+  "released",
+  "dispute_opened",
+  "dispute_resolved",
+  "reminder",
+  "hold_about_to_end",
+  "slot_offered",
+] as const;
+export type NotificationKindValue = (typeof NOTIFICATION_KINDS)[number];
+
+export const NOTIFICATION_STATES = ["pending", "delivered", "failed", "abandoned"] as const;
+export type NotificationState = (typeof NOTIFICATION_STATES)[number];
+
+/** Issue #278: durable outbound notification queue. One row per message to
+ * send, enqueued in the same transaction as the change that causes it. */
+export const notifications = sqliteTable("notifications", {
+  id: text("id").primaryKey(),
+  recipientWallet: text("recipient_wallet").notNull(),
+  /** The recipient's own contact address (never the other party's). */
+  recipientAddress: text("recipient_address"),
+  kind: text("kind", { enum: NOTIFICATION_KINDS }).notNull(),
+  bookingId: text("booking_id").notNull(),
+  /** JSON payload containing identifiers + state only. */
+  payload: text("payload").notNull().default("{}"),
+  state: text("state", { enum: NOTIFICATION_STATES }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  /** UTC epoch milliseconds. */
+  nextAttemptAt: integer("next_attempt_at").notNull(),
+  lastAttemptAt: integer("last_attempt_at"),
+  deliveredAt: integer("delivered_at"),
+  lastError: text("last_error"),
+  /** Unique idempotency key -- a message is never sent twice for one event. */
+  dedupeKey: text("dedupe_key").notNull().unique(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const notificationPreferences = sqliteTable(
+  "notification_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+/** Issue #280: reconciler anomalies surfaced on the admin operations page,
+ * ack'ed with an admin note. */
+export const reconcilerAnomalies = sqliteTable("reconciler_anomalies", {
+  id: text("id").primaryKey(),
+  bookingId: text("booking_id").notNull(),
+  contractId: text("contract_id").notNull(),
+  reason: text("reason").notNull(),
+  ledgerSeq: text("ledger_seq").notNull(),
+  status: text("status", { enum: ["open", "acknowledged"] }).notNull().default("open"),
+  note: text("note"),
+  acknowledgedBy: text("acknowledged_by"),
+  acknowledgedAt: integer("acknowledged_at"),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const escrowEvents = sqliteTable("escrow_events", {
   id: text("id").primaryKey(),
   bookingId: text("booking_id")
@@ -1409,3 +1602,66 @@ export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
 }, (table) => [
   index("idx_sponsor_submissions_day").on(table.day),
 ]);
+
+// ---------------------------------------------------------------------------
+// Issue #364: verified notification email addresses, per-kind unsubscribe
+// preferences and bounce/complaint in-app notices.
+// ---------------------------------------------------------------------------
+
+export const emailAddresses = sqliteTable("email_addresses", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  normalizedEmail: text("normalized_email").notNull(),
+  locale: text("locale").notNull().default("en"),
+  confirmationToken: text("confirmation_token"),
+  tokenExpiresAt: integer("token_expires_at"),
+  verifiedAt: integer("verified_at"),
+  createdAt: integer("created_at").notNull(),
+  lastSentAt: integer("last_sent_at"),
+  disabledAt: integer("disabled_at"),
+  disabledReason: text("disabled_reason"),
+  unsubscribeToken: text("unsubscribe_token").notNull(),
+}, (table) => [
+  index("idx_email_addresses_wallet").on(table.walletAddress),
+  index("idx_email_addresses_token").on(table.confirmationToken),
+  index("idx_email_addresses_unsubscribe").on(table.unsubscribeToken),
+]);
+export type EmailAddressRow = typeof emailAddresses.$inferSelect;
+
+export const emailPreferences = sqliteTable(
+  "email_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    unsubscribedAt: integer("unsubscribed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+export const emailNotices = sqliteTable("email_notices", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  kind: text("kind").notNull(),
+  message: text("message").notNull(),
+  createdAt: integer("created_at").notNull(),
+  acknowledgedAt: integer("acknowledged_at"),
+}, (table) => [
+  index("idx_email_notices_wallet").on(table.walletAddress),
+]);
+export type EmailNoticeRow = typeof emailNotices.$inferSelect;
+
+/** Issue #259: keyed cache entries for anchor discovery and price data
+ * (rate, SEP-38 config, SEP-6 limits, stellar.toml, USDC asset). Each row
+ * holds a JSON-serialised value plus its fetch timestamp, freshness period
+ * and max-stale window. Written and read through `backend/src/cache/store.ts`
+ * rather than directly through Drizzle -- declared here so the schema stays
+ * in sync with `migrations.ts`. */
+export const cacheEntries = sqliteTable("cache_entries", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  fetchedAtMs: integer("fetched_at_ms").notNull(),
+  freshForMs: integer("fresh_for_ms").notNull(),
+  maxStaleMs: integer("max_stale_ms").notNull(),
+});

@@ -21,14 +21,16 @@ import {
   lockDeposit,
   openLocalDeposit,
   requestAnchorChallenge,
+  retryLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   submitSignedTransaction,
   verifyAnchorChallenge,
   type HoldSlotInput,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
+import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse, Sep12Field } from "../../api/types";
 import { localDepositErrorMessage } from "../../components/LocalCurrencyPanel";
 import { signInErrorMessage } from "../../components/SignInPanel";
 import { ESCROW_UNAVAILABLE_CODE } from "../../lib/escrowConfirmation";
@@ -58,6 +60,13 @@ export interface UseLockFlowOptions {
   /** Issue #359: the staff member picked on the shop page, if any. */
   staffId?: string;
   session?: Session;
+  /** The page's current local-deposit view; the SEP-12 identity step
+   * (issue #258) keeps its status/rail/bank details and only swaps in
+   * the identity fields the anchor asked for. */
+  localDeposit?: LocalDepositView;
+  /** Translated `common.connectionDropped` copy (issue #340 i18n),
+   * passed in by the page so this hook stays translation-agnostic. */
+  connectionDroppedMessage?: string;
   depositQuote?: DisplayedQuote;
   quoteAmount?: string;
   clientEmail: string;
@@ -84,17 +93,40 @@ export interface UseLockFlowOptions {
   onResumeRetryAllowed: () => void;
 }
 
-const CONNECTION_DROPPED = "Connection dropped. Your deposit is untouched.";
+const CONNECTION_DROPPED = "Connection dropped. Try again.";
+
+/** Issue #258: keeps the existing deposit view (status, hold, rail) and
+ * applies the exact `fields`/`existing` shape the backend identity step
+ * returns, so the panel reads one contract. */
+function identityDepositView(
+  current: LocalDepositView | undefined,
+  result: { fields?: Sep12Field[]; existing?: Record<string, unknown> },
+  fallbackHoldExpiresAt?: number | null,
+): LocalDepositView {
+  return {
+    ...(current ?? {
+      status: "waiting",
+      statusLabel: "Waiting for your transfer",
+      rail: "sep6",
+      bankDetails: {},
+      holdExpiresAt: fallbackHoldExpiresAt ?? null,
+      sandbox: false,
+    }),
+    needsIdentity: true,
+    fields: result.fields ?? [],
+    existing: result.existing ?? {},
+  };
+}
 
 /** The old `describeError`/`handleFlowError` classification, as data. */
-export function classifyFlowFailure(error: unknown): FlowFailure {
+export function classifyFlowFailure(error: unknown, connectionDropped: string = CONNECTION_DROPPED): FlowFailure {
   if (error instanceof ApiError) {
     if (error.status === 401) return { kind: "unauthorized" };
     switch (error.code) {
       case "HOLD_EXPIRED":
         return { kind: "hold-expired", message: "This hold has expired. The slot may already be taken again." };
       case "SLOT_IN_PAST":
-        return { kind: "slot-in-past", message: error.message || CONNECTION_DROPPED };
+        return { kind: "slot-in-past", message: error.message || connectionDropped };
       case "INTAKE_INCOMPLETE":
         return { kind: "intake-incomplete", message: error.message };
       case "DEPLOY_IN_FLIGHT":
@@ -102,7 +134,7 @@ export function classifyFlowFailure(error: unknown): FlowFailure {
       case "DEPOSIT_LANDED":
         return { kind: "deposit-landed" };
       case ESCROW_UNAVAILABLE_CODE:
-        return { kind: "escrow-unavailable", message: error.message || CONNECTION_DROPPED };
+        return { kind: "escrow-unavailable", message: error.message || connectionDropped };
       case "SHORT_DEPOSIT": {
         const details = error.details as
           | { receivedAmount?: string; requiredAmount?: string; asset?: string }
@@ -118,10 +150,10 @@ export function classifyFlowFailure(error: unknown): FlowFailure {
         return { kind: "fatal", message: error.message || "The anchor transfer did not credit enough." };
       }
       default:
-        return { kind: "fatal", message: error.message || CONNECTION_DROPPED };
+        return { kind: "fatal", message: error.message || connectionDropped };
     }
   }
-  return { kind: "fatal", message: CONNECTION_DROPPED };
+  return { kind: "fatal", message: connectionDropped };
 }
 
 /** Thrown inside a txPipeline callback when the machine attempt that
@@ -139,10 +171,10 @@ class PipelineAbortedError extends Error {}
  * error handler: DEPOSIT_LANDED / INTAKE_INCOMPLETE / SHORT_DEPOSIT /
  * escrow-unavailable kinds survive), except an unknown outcome, where the
  * pipeline's do-not-retry-blindly copy replaces the generic message. */
-function pipelineSubmitFailure(kind: "deploy" | "fund", failure: PipelineFailure): FlowFailure {
+function pipelineSubmitFailure(kind: "deploy" | "fund", failure: PipelineFailure, connectionDropped: string = CONNECTION_DROPPED): FlowFailure {
   if (failure.failureClass === "session-expired") return { kind: "unauthorized" };
   if (kind === "deploy") {
-    const base = classifyFlowFailure(failure.cause);
+    const base = classifyFlowFailure(failure.cause, connectionDropped);
     if (base.kind === "escrow-unavailable") {
       return { kind: "escrow-unavailable", message: failure.message };
     }
@@ -151,12 +183,12 @@ function pipelineSubmitFailure(kind: "deploy" | "fund", failure: PipelineFailure
   if (failure.failureClass === "connection-lost-unknown-outcome") {
     return { kind: "fatal", message: failure.message };
   }
-  return classifyFlowFailure(failure.cause);
+  return classifyFlowFailure(failure.cause, connectionDropped);
 }
 
 type HoldAcquireFailure = Extract<LockFlowEvent, { type: "hold-acquire-failed" }>["failure"];
 
-function classifyHoldFailure(error: unknown, mode: "explicit" | "resume"): HoldAcquireFailure {
+function classifyHoldFailure(error: unknown, mode: "explicit" | "resume", connectionDropped: string = CONNECTION_DROPPED): HoldAcquireFailure {
   if (error instanceof ApiError) {
     if (error.status === 401) return { kind: "unauthorized" };
     if (error.code === "TOO_MANY_HOLDS") {
@@ -179,9 +211,9 @@ function classifyHoldFailure(error: unknown, mode: "explicit" | "resume"): HoldA
     if (error.code === "SLOT_IN_PAST") {
       return { kind: "message", message: "This slot has already started. Please pick a later slot." };
     }
-    return { kind: "message", message: error.message || CONNECTION_DROPPED };
+    return { kind: "message", message: error.message || connectionDropped };
   }
-  return mode === "resume" ? { kind: "silent" } : { kind: "message", message: CONNECTION_DROPPED };
+  return mode === "resume" ? { kind: "silent" } : { kind: "message", message: connectionDropped };
 }
 
 export function useLockFlow(options: UseLockFlowOptions) {
@@ -341,7 +373,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
             void dispatch({
               type: "hold-acquire-failed",
               attempt: command.attempt,
-              failure: classifyHoldFailure(error, command.mode),
+              failure: classifyHoldFailure(error, command.mode, opts.connectionDroppedMessage),
             });
           }
           return;
@@ -362,7 +394,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
                   ? ({ kind: "hold-expired", message: "This hold has expired. The slot may already be taken again." } as const)
                   : ({
                       kind: "message",
-                      message: error instanceof ApiError && error.message ? error.message : CONNECTION_DROPPED,
+                      message: error instanceof ApiError && error.message ? error.message : (opts.connectionDroppedMessage ?? CONNECTION_DROPPED),
                     } as const);
             void dispatch({ type: "cancel-hold-failed", attempt: command.attempt, failure });
           }
@@ -390,7 +422,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
             void dispatch({
               type: "deploy-build-failed",
               attempt: command.attempt,
-              failure: classifyFlowFailure(error),
+              failure: classifyFlowFailure(error, opts.connectionDroppedMessage),
               nowMs: Date.now(),
             });
           }
@@ -448,7 +480,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
             submitResultsRef.current.delete(`${kind}:${command.signedXdr}`);
             const result = await pipelineResult;
             if (result.status === "done") dispatchSubmitted();
-            else dispatchSubmitFailed(pipelineSubmitFailure(kind, result.failure));
+            else dispatchSubmitFailed(pipelineSubmitFailure(kind, result.failure, opts.connectionDroppedMessage));
             return;
           }
           try {
@@ -456,7 +488,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
             await submitSignedTransaction(command.bookingId, command.signedXdr, session);
             dispatchSubmitted();
           } catch (error) {
-            dispatchSubmitFailed(session ? classifyFlowFailure(error) : { kind: "unauthorized" });
+            dispatchSubmitFailed(session ? classifyFlowFailure(error, opts.connectionDroppedMessage) : { kind: "unauthorized" });
           }
           return;
         }
@@ -543,7 +575,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
                 result.failure.stage === "awaiting-confirmation" &&
                 result.failure.failureClass === "prompt-cancelled"
                   ? { kind: "assertion-cancelled" }
-                  : classifyFlowFailure(result.failure.cause),
+                  : classifyFlowFailure(result.failure.cause, opts.connectionDroppedMessage),
               nowMs: Date.now(),
             });
           }
@@ -700,6 +732,19 @@ export function useLockFlow(options: UseLockFlowOptions) {
     [dispatch],
   );
 
+  /** Issue #258: the anchor needs identity information before the
+   * deposit can proceed. Show the generated form over the current view;
+   * once the fields are approved the deposit opens automatically and
+   * the panel switches to bank details. */
+  const applyIdentityDepositView = useCallback(
+    (result: { fields?: Sep12Field[]; existing?: Record<string, unknown> }) => {
+      const flow = stateRef.current.flow;
+      const fallbackHoldExpiresAt = "holdExpiresAt" in flow ? flow.holdExpiresAt : undefined;
+      applyLocalDepositView(identityDepositView(optionsRef.current.localDeposit, result, fallbackHoldExpiresAt));
+    },
+    [applyLocalDepositView],
+  );
+
   /** Issue #254: opens the anchor's SEP-24 page in a popup. A browser that
    * blocks it leaves the panel's own button as the way in; status polling
    * continues either way. */
@@ -792,10 +837,18 @@ export function useLockFlow(options: UseLockFlowOptions) {
           setLocalNotice("Getting your account ready did not finish. Try again.");
           return;
         }
+        if ("needsIdentity" in opened && opened.needsIdentity) {
+          applyIdentityDepositView(opened);
+          return;
+        }
         applyLocalDepositView(opened);
         if (opened.rail === "sep24" && opened.interactiveUrl) {
           openInteractivePopup(opened.interactiveUrl);
         }
+        return;
+      }
+      if ("needsIdentity" in result && result.needsIdentity) {
+        applyIdentityDepositView(result);
         return;
       }
       applyLocalDepositView(result);
@@ -803,7 +856,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
         openInteractivePopup(result.interactiveUrl);
       }
     },
-    [applyLocalDepositView, dismissedLocalNotice, dispatch, openInteractivePopup],
+    [applyIdentityDepositView, applyLocalDepositView, dismissedLocalNotice, dispatch, openInteractivePopup],
   );
 
   const currentHoldAndSession = useCallback((): { bookingId: string; session: Session } | undefined => {
@@ -868,6 +921,39 @@ export function useLockFlow(options: UseLockFlowOptions) {
     }
   }, [applyLocalDepositView, currentHoldAndSession, dispatch]);
 
+  /** Issue #258: submits SEP-12 identity fields for the deposit. Once
+   * the anchor approves them, the deposit opens automatically and the
+   * panel switches to bank details. If the anchor still needs
+   * information, the form is re-rendered with the updated field set. */
+  const submitLocalDepositIdentityFields = useCallback(
+    async (fields: Record<string, string>): Promise<void> => {
+      const current = currentHoldAndSession();
+      if (!current) return;
+      setLocalBusy(true);
+      setLocalNotice(undefined);
+      try {
+        const result = await submitLocalDepositIdentity(current.bookingId, fields, current.session);
+        if ("needsIdentity" in result && result.needsIdentity) {
+          applyIdentityDepositView(result);
+        } else if ("needsTrustline" in result && result.needsTrustline) {
+          setLocalNotice("Getting your account ready. Try again.");
+        } else if ("holdExpiresAt" in result) {
+          applyLocalDepositView(result as LocalDepositView);
+        }
+      } catch (error) {
+        const message = localDepositErrorMessage(error);
+        if (message === "unauthorized") {
+          void dispatch({ type: "session-expired" });
+          return;
+        }
+        setLocalNotice(message);
+      } finally {
+        setLocalBusy(false);
+      }
+    },
+    [applyIdentityDepositView, applyLocalDepositView, currentHoldAndSession, dispatch],
+  );
+
   /** Retry a failed local-currency transfer against the *same* hold. */
   const retryFailedDeposit = useCallback(async (): Promise<void> => {
     const current = currentHoldAndSession();
@@ -875,21 +961,18 @@ export function useLockFlow(options: UseLockFlowOptions) {
     setLocalBusy(true);
     setLocalNotice(undefined);
     try {
-      const result = await fetch(`/api/bookings/${current.bookingId}/deposit/local/retry`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${current.session.token}`,
-        },
-      }).catch(() => {
-        setLocalNotice("Connection error. Try again.");
-      });
-      if (result?.ok) {
-        const data = (await result.json()) as LocalDepositView;
-        applyLocalDepositView(data);
-        if (data.rail === "sep24" && data.interactiveUrl) {
-          openInteractivePopup(data.interactiveUrl);
-        }
+      const data = await retryLocalDeposit(current.bookingId, current.session);
+      if ("needsIdentity" in data && data.needsIdentity) {
+        applyIdentityDepositView(data);
+        return;
+      }
+      if ("needsTrustline" in data && data.needsTrustline) {
+        setLocalNotice("Getting your account ready. Try again.");
+        return;
+      }
+      applyLocalDepositView(data);
+      if (data.rail === "sep24" && data.interactiveUrl) {
+        openInteractivePopup(data.interactiveUrl);
       }
     } catch (error) {
       const message = localDepositErrorMessage(error);
@@ -901,7 +984,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
     } finally {
       setLocalBusy(false);
     }
-  }, [applyLocalDepositView, currentHoldAndSession, dispatch, openInteractivePopup]);
+  }, [applyIdentityDepositView, applyLocalDepositView, currentHoldAndSession, dispatch, openInteractivePopup]);
 
   return {
     state,
@@ -912,6 +995,7 @@ export function useLockFlow(options: UseLockFlowOptions) {
     startLocalCurrency,
     handleSimulate,
     retryFailedDeposit,
+    submitLocalDepositIdentityFields,
     openInteractivePopup,
   };
 }

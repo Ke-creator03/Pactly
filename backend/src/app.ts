@@ -10,13 +10,35 @@
  * black-box startup test (`db.test.ts`) is unaffected: it still spawns the
  * real process and hits `/health` over the real port.
  */
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { Hono } from "hono";
 import { Account, Asset, StrKey } from "@stellar/stellar-sdk";
 import type { HorizonAccountBalances, SwapPathFinder } from "./payments/swap.js";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
 import type { Context, Next } from "hono";
+import { sql } from "drizzle-orm";
+
+import { createStreamResponse, extractStreamToken, jwtExpiryMs } from "./http/stream.js";
+import { walletIsBookingParty } from "./db/streamEvents.js";
+import { defaultMetrics } from "./observability/metrics.js";
+import { logger, requestLogStorage } from "./observability/logger.js";
+import {
+  getNotificationPreferences,
+  setNotificationPreference,
+  type NotificationPreferencesView,
+} from "./notifications/repository.js";
+import { verifyUnsubscribeToken } from "./notifications/unsubscribe.js";
+import {
+  OPERATIONS_CAUSES,
+  adminAcknowledgeAnomaly,
+  adminRecheckSubmission,
+  adminReconcileBooking,
+  adminReleaseHold,
+  buildAdminOperations,
+} from "./services/adminOperations.js";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { bodyLimit } from "hono/body-limit";
 
@@ -63,12 +85,27 @@ import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountR
 import { signXdrForWallet } from "./custodial/keys.js";
 import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
-import { getProviderProfileById, getProviderProfileByWallet } from "./db/providerProfiles.js";
+import { createEmailTransport, type EmailTransport } from "./services/emailTransport.js";
+import {
+  acknowledgeEmailNotice,
+  confirmEmailAddress,
+  EmailRateLimitError,
+  EmailTokenError,
+  EmailWebhookPayloadError,
+  handleEmailWebhook,
+  InvalidEmailAddressError,
+  listEmailNotices,
+  notifyBooking,
+  requestEmailVerification,
+  unsubscribeEmail,
+} from "./services/emailNotifications.js";
+import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
 import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
+import type { AnchorCacheStore } from "./cache/store.js";
 import {
   InvalidAvailabilitySlotsError,
   InvalidProviderProfileError,
@@ -120,15 +157,23 @@ import {
   BookingNotFoundError,
   DisputeWindowClosedError,
   BookingsPausedError,
+  InvalidSeriesInputError,
   InvalidDisputeReasonError,
   NothingToPayError,
   ReleasedDepositError,
   ShortDepositError,
+  SlotInPastError,
   SlotTakenError,
   SlotUnavailableError,
   TooManyHoldsError,
   ProviderSelfBookingError,
   XdrMismatchError,
+  SeriesConflictError,
+  SeriesLockConfigError,
+  SeriesLockSignerRequiredError,
+  SeriesLockUnsupportedError,
+  SeriesNotFoundError,
+  SeriesTooLargeError,
   approveAppointment,
   buildBalancePayment,
   cancelHold,
@@ -137,12 +182,17 @@ import {
   fundDeposit,
   getBookingForClient,
   getBookingForClientOrProvider,
+  getBookingSeries,
   getBookingView,
+  holdSeries,
   holdSlot,
   listBookingsForClient,
   listBookingsForProvider,
   listOpenDisputes,
+  listPendingDisputes,
+  InvalidSplitResolutionError,
   lockDeposit,
+  lockSeries,
   markArrived,
   markBalancePaidCash,
   openDispute,
@@ -160,6 +210,7 @@ import {
   type BuildBalancePaymentDeps,
   type BuildSwapPaymentDeps,
   type ReconcilePaymentDeps,
+  type LockSeriesDeps,
 } from "./services/booking.js";
 import { getProviderTrustlineStatus } from "./services/providerTrustline.js";
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "./anchor/usdc.js";
@@ -183,13 +234,13 @@ import {
   getAuditHead,
   listAuditTrailForBooking,
 } from "./db/auditLog.js";
-import { defaultEscrowAdapter } from "./escrow/trustless-work/client.js";
 import {
   bindTrustlessWorkCircuit,
   isTrustlessWorkCircuitBlocking,
   trustlessWorkRetryAfterSeconds,
 } from "./escrow/trustless-work/circuit.js";
-import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
+import { runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
+import type { ReadNativeBookings } from "./chain/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
 import type { EscrowAdapter } from "./escrow/interface.js";
 import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
@@ -202,7 +253,7 @@ import {
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
 import { corsAllowlist } from "./http/cors.js";
-import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
+import { applyRateLimits, discoveryRateLimit, clientIp, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings, type RateLimitStore } from "./http/rateLimit.js";
 import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
 import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
@@ -211,10 +262,19 @@ import {
   claimBalanceReconcileSync,
   claimEscrowReconcileSync,
   getBookingById,
+  listActiveBookingsForSlot,
+  listConflictedBookings,
   setBookingNote,
   clearBookingNote,
   setLateNote,
 } from "./db/bookings.js";
+import {
+  acknowledgeEscrowAnomaly,
+  getEscrowAnomaly,
+  listEscrowAnomalies,
+} from "./db/escrowAnomalies.js";
+import { insertAdminDecisionAuditSync } from "./db/adminDecisionAudit.js";
+import { getEscrowDisputeResolution } from "./db/escrowDisputeResolutions.js";
 import { claimCashOutReconcileSync, getCashOutForProvider } from "./db/cashOuts.js";
 
 import {
@@ -229,9 +289,13 @@ import {
   AnchorUnavailableError,
   QuoteMismatchError,
   QuoteStaleError,
+  Sep12FieldValidationError,
+  Sep12NeedsInfoError,
   UsdcTrustlineMissingError,
 } from "./anchor/errors.js";
 import { fetchIndicativePrice, type Sep38FetchLike } from "./anchor/sep38.js";
+import { readCustomer } from "./anchor/sep12.js";
+import { requireFreshAnchorJwt } from "./services/auth.js";
 import type { AnchorFetchLike } from "./anchor/http.js";
 import type { UsdcTrustlineDeps } from "./anchor/trustline.js";
 import {
@@ -247,6 +311,7 @@ import {
   reconcileCashOutPayment,
   startCashOut,
   submitCashOut,
+  submitCashOutIdentity,
   type CashOutDeps,
 } from "./services/cashOut.js";
 import { findDuplicateBalancePayments, type DuplicateBalancePaymentDeps } from "./services/balancePaymentAudit.js";
@@ -258,6 +323,7 @@ import {
   openLocalDeposit,
   readLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
   type LocalDepositDeps,
@@ -327,6 +393,18 @@ import {
   reportReview,
   unhideReview,
 } from "./services/reviews.js";
+import {
+  InvalidEmbedOriginError,
+  TooManyEmbedOriginsError,
+  addShopEmbedOrigin,
+  embedContentSecurityPolicy,
+  frameAncestorsFor,
+  removeShopEmbedOrigin,
+  renderEmbedHtml,
+} from "./services/embed.js";
+import { listEmbedOrigins } from "./db/embedOrigins.js";
+import { getProviderProfileByWallet } from "./db/providerProfiles.js";
+import { SeoCache, renderProviderPage, renderRobots, renderSitemap } from "./services/seo.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -334,6 +412,8 @@ export interface Variables {
    * role-based authorization (admin/provider) is a later story's job, not
    * this one's -- see this story's own Design Notes. */
   walletAddress: string;
+  /** Issue #279: request id attached to every log line while serving it. */
+  requestId: string;
   sessionId: string;
   db: Db;
 }
@@ -457,31 +537,52 @@ function parseDiscoverFilters(c: Context<{ Variables: Variables }>): DiscoverFil
   return filters;
 }
 
-export interface CreateAppOptions {
-  /** Overrides the escrow adapter every booking route uses -- defaults to
-   * the real Trustless-Work-backed one. A test can inject a fake adapter
-   * to exercise `502 ESCROW_REJECTED`/accepted-deploy paths without a real
-   * Trustless Work API key. */
-  escrowAdapter?: EscrowAdapter;
-  /** Overrides the manual booking reconcile read for route-level tests. */
-  reconcilerListEscrows?: ReconcilerDeps["listEscrows"];
-  /** Overrides the platform-role check for manual reconcile tests. */
-  reconcilerPlatformAddress?: string;
-  /** Native contract id used to dispatch the manual reconcile route.
-   * Defaults to `ESCROW_CONTRACT_ID`. */
-  nativeContractId?: string;
-  /** Overrides the native reconciler's batch getter for route tests. */
-  nativeReconcilerRead?: import("./chain/reconciler.js").ReadNativeBookings;
-  /** Story 3.7: overrides `POST /bookings/:id/balance/pay`'s own network
-   * seams (how the client's account is loaded, how the USDC asset is
-   * resolved) -- same "inject the network access" discipline as
-   * `escrowAdapter` above, so a test never needs a real Soroban RPC
-   * endpoint or a real anchor `stellar.toml` to exercise this route. */
-  buildBalancePaymentDeps?: BuildBalancePaymentDeps;
-  /** Story 3.7: overrides `POST /bookings/:id/balance/submit`'s own
-   * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
-   * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
-  submitBalancePaymentDeps?: SubmitPaymentDeps;
+/** Rate limits always carry one explicit store and clock. The production
+ * composition (`composition.ts`) supplies the process-wide defaults; a test
+ * supplies its own so counts never leak between tests. */
+export type AppRateLimitSettings = RateLimitSettings & {
+  store: RateLimitStore;
+  now: () => number;
+};
+
+/** Every dependency `createApp` needs, all required. Production code builds
+ * this once in `composition.ts` from `config`. Tests build it through
+ * `test/appHelper.ts`, which starts from the production object and replaces
+ * only the seams that test needs. No optional override on this interface
+ * silently chooses a default inside `createApp`. */
+export interface AppDependencies {
+  db: Db;
+  escrowAdapter: EscrowAdapter;
+  /** Platform address the reconcile cross-checks every row against. */
+  reconcilerPlatformAddress: string;
+  /** The Trustless Work escrow read the manual reconcile uses. */
+  reconcilerListEscrows: ReconcilerDeps["listEscrows"];
+  /** Native contract id used to dispatch the manual reconcile route. */
+  nativeContractId: string;
+  /** The native reconciler's batch getter. */
+  nativeReconcilerRead: ReadNativeBookings;
+  buildBalancePaymentDeps: BuildBalancePaymentDeps;
+  submitBalancePaymentDeps: SubmitPaymentDeps;
+  quoteFetchImpl: Sep38FetchLike | undefined;
+  localDepositDeps: LocalDepositDeps;
+  cashOutDeps: CashOutDeps;
+  passkeyDeps: PasskeyDeps;
+  accountReadyDeps: EnsureAccountReadyDeps;
+  rateFetchImpl: Sep38FetchLike | undefined;
+  usdcTrustlineDeps: UsdcTrustlineDeps;
+  rateLimit: AppRateLimitSettings;
+  /** Once this returns `true`, every request -- `/health` included -- is
+   * answered 503 with `Retry-After`. */
+  isShuttingDown: () => boolean;
+  idempotency: IdempotencyOptions;
+  /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
+  passkeySponsorAvailable: boolean;
+  submitSponsoredWallet: typeof submitPasskeyKitXdr;
+  walletLoginDeps: WalletLoginDeps;
+  walletLoginAvailable: boolean;
+  allowedOrigins: string[];
+  trustProxy: boolean;
+  // Seams added on main after issue #334; optional, with the default chosen in `createApp`.
   /** Issue #257: overrides the submit/poll seam for
    * `POST /bookings/:id/balance/swap/submit`; falls back to
    * `submitBalancePaymentDeps`. */
@@ -509,52 +610,61 @@ export interface CreateAppOptions {
   /** Issue #249: overrides the one-off duplicate balance payment audit's
    * Horizon read and USDC resolution. */
   duplicateBalancePaymentDeps?: DuplicateBalancePaymentDeps;
-  /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
-   * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
-   * exercise the quote route's success/unavailable/unsupported paths
-   * without a real anchor. */
-  quoteFetchImpl?: Sep38FetchLike;
-  /** Story 2.4: overrides every network call the local-currency deposit
-   * path makes (toml, SEP-10/12/6, SEP-38 limits, Horizon trustline check,
-   * change-trust build/submit) -- a test never reaches the live anchor. */
-  localDepositDeps?: LocalDepositDeps;
-  /** Issue #1: overrides every network call the cash-out path makes (anchor
-   * SEP-6/12/38, Horizon balance, payment build/submit) -- a test never
-   * reaches the live anchor or RPC. */
-  cashOutDeps?: CashOutDeps;
-  /** Passkey pivot: overrides the ceremony clock (`now`) so a test can
-   * expire a challenge without waiting. */
-  passkeyDeps?: PasskeyDeps;
-  /** Passkey pivot: overrides every network seam `ensureAccountReady`
-   * touches (friendbot, anchor toml, RPC build/submit). Defaults to the
-   * real network. A test that leaves this unset but never registers a
-   * user never triggers it either. */
-  accountReadyDeps?: EnsureAccountReadyDeps;
-  /** Passkey pivot: overrides `GET /rate`'s anchor `fetch` seam --
-   * defaults to `quoteFetchImpl`, since it is the same SEP-38 call. */
-  rateFetchImpl?: Sep38FetchLike;
-  /** Issue #4: overrides the network seams behind "can this wallet hold
-   * USDC at all?" (Horizon account load, USDC discovery, trustline read)
-   * -- the same inject-the-network discipline as `localDepositDeps` above,
-   * so a test exercising the lock and provider-approval routes never
-   * reaches a real Horizon endpoint. */
-  usdcTrustlineDeps?: UsdcTrustlineDeps;
-  /** Overrides any part of the per-IP rate limits -- defaults come from
-   * `config` and share one process-wide store. A test passes its own
-   * `store`/`now` so counts never leak between tests. */
-  rateLimit?: Partial<RateLimitSettings>;
-  /** Issue #331: once this returns `true`, every request -- `/health`
-   * included -- is answered 503 with `Retry-After`. */
-  isShuttingDown?: () => boolean;
-  idempotency?: IdempotencyOptions;
-  /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
-  passkeySponsorAvailable?: boolean;
-  submitSponsoredWallet?: typeof submitPasskeyKitXdr;
-  walletLoginDeps?: WalletLoginDeps;
-  walletLoginAvailable?: boolean;
-  /** Overrides `config.allowedOrigins` and `config.trustProxy` (tests). */
-  allowedOrigins?: string[];
-  trustProxy?: boolean;
+  /** Issue #259: a DB-backed stale-while-revalidate cache store for anchor
+   * discovery and price data. When provided, `GET /rate` and related anchor
+   * lookups read through it; when omitted, the modules' in-process caches
+   * are used instead. */
+  cacheStore?: AnchorCacheStore;
+  /** Issue #364: overrides the email transport (tests inject LogEmailTransport). */
+  emailTransport?: EmailTransport;
+  /** Issue #360: the embeddable widget. `loadEmbedHtml` returns the built
+   * `embed.html` (defaults to fetching it from the first `PACTLY_RP_ORIGIN`). */
+  embed?: { loadEmbedHtml?: () => Promise<string> };
+  /** Issue #361: link previews. `publicOrigin` is the canonical site origin
+   * (defaults to the first `PACTLY_RP_ORIGIN`); `loadIndexHtml` returns the
+   * built `index.html` the tags are inserted into (defaults to fetching it
+   * from that origin). */
+  seo?: { publicOrigin?: string; loadIndexHtml?: () => Promise<string> };
+  /** Issue #277: set false on the serverless entry so clients fall back to
+   * polling. Defaults to true. */
+  streaming?: boolean;
+  streamHeartbeatIntervalMs?: number;
+  streamPollIntervalMs?: number;
+  streamMaxConnectionsPerWallet?: number;
+  /** Issue #279: overrides `/metrics` protection for tests. */
+  metricsToken?: string;
+  metricsAllowlist?: string[];
+  /** Issue #279: injectable readiness checks (db, escrow config, RPC, anchor). */
+  readiness?: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    checkDatabase?: () => Promise<boolean> | boolean;
+    checkEscrowConfig?: () => boolean;
+    /** How long one readiness result is reused. Defaults to 10 seconds. */
+    cacheMs?: number;
+  };
+  /** Issue #278: transport used by the notification job when the runner
+   * ticks, injected by tests. */
+  notificationTransport?: import("./notifications/types.js").NotificationTransport;
+  /** Issue #347: test seams for the native series batch lock route. The
+   * default path uses `config.escrowProvider`; on Trustless Work the route
+   * refuses before any escrow call. */
+  seriesNativeSigner?: LockSeriesDeps["signer"];
+  seriesNativeCreateBookings?: LockSeriesDeps["createBookings"];
+  seriesNativeChainDeps?: LockSeriesDeps["chainDeps"];
+  seriesNativeContractId?: string;
+  seriesEscrowProvider?: string;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function resolveStatus(c: Context): number {
+  const response = (c as unknown as { res?: Response }).res;
+  return response?.status ?? 200;
 }
 
 /** TLS usually ends at a proxy, whose word counts only when it is trusted. */
@@ -570,14 +680,37 @@ function servedOverHttps(c: Context, trustProxy: boolean): boolean {
  * shutdown: about how long a restart takes. */
 const SHUTDOWN_RETRY_AFTER_SECONDS = 10;
 
-export function createApp(db: Db, options: CreateAppOptions = {}): App {
+export function createApp(dependencies: AppDependencies): App {
+  const {
+    db,
+    escrowAdapter,
+    reconcilerPlatformAddress,
+    reconcilerListEscrows,
+    nativeContractId,
+    nativeReconcilerRead,
+    buildBalancePaymentDeps,
+    submitBalancePaymentDeps,
+    quoteFetchImpl,
+    passkeyDeps,
+    accountReadyDeps,
+    rateFetchImpl,
+    usdcTrustlineDeps,
+    rateLimit,
+    isShuttingDown,
+    idempotency: idempotencyOptions,
+    passkeySponsorAvailable,
+    submitSponsoredWallet,
+    walletLoginDeps,
+    walletLoginAvailable,
+    allowedOrigins,
+    trustProxy,
+  } = dependencies;
   bindTrustlessWorkCircuit(db);
   const app: App = new Hono<{ Variables: Variables }>();
   app.use("*", async (c, next) => { c.set("db", db); await next(); });
-  const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
-  const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
-  const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
-  const submitSwapDeps = options.submitSwapDeps ?? options.submitBalancePaymentDeps ?? {};
+  // Main's newer routes read their seams as `options.<name>`.
+  const options = dependencies;
+  const submitSwapDeps = options.submitSwapDeps ?? submitBalancePaymentDeps;
   const swapDeps = options.swapDeps ?? {};
   const reconcilePaymentDeps: ReconcilePaymentDeps = {
     ...options.reconcilePaymentDeps,
@@ -588,24 +721,119 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         : {}),
     ...(options.reconcilePaymentDeps?.getTransaction
       ? {}
-      : options.cashOutDeps?.getTransaction
-        ? { getTransaction: options.cashOutDeps.getTransaction }
+      : dependencies.cashOutDeps.getTransaction
+        ? { getTransaction: dependencies.cashOutDeps.getTransaction }
         : {}),
   };
-  const quoteFetchImpl = options.quoteFetchImpl;
-  const passkeyDeps = options.passkeyDeps ?? {};
-  const accountReadyDeps = options.accountReadyDeps ?? {};
-  const rateFetchImpl = options.rateFetchImpl ?? quoteFetchImpl;
-  const localDepositDeps: LocalDepositDeps = {
-    ...options.localDepositDeps,
-    fetchImpl: options.localDepositDeps?.fetchImpl ?? (quoteFetchImpl as AnchorFetchLike | undefined),
+  const cacheStore = options.cacheStore;
+  const resolvedLocalDepositDeps: LocalDepositDeps = {
+    ...dependencies.localDepositDeps,
+    fetchImpl: dependencies.localDepositDeps.fetchImpl ?? (quoteFetchImpl as AnchorFetchLike | undefined),
   };
-  const cashOutDeps: CashOutDeps = {
-    ...options.cashOutDeps,
-    fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
+  const resolvedCashOutDeps: CashOutDeps = {
+    ...dependencies.cashOutDeps,
+    fetchImpl: dependencies.cashOutDeps.fetchImpl ?? resolvedLocalDepositDeps.fetchImpl,
   };
-  const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
-  const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...options.idempotency });
+  const resolvedRateFetchImpl = rateFetchImpl ?? quoteFetchImpl;
+  const emailTransport: EmailTransport = options.emailTransport ?? createEmailTransport();
+  const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...idempotencyOptions });
+
+  // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
+  // same `{code, message}` envelope). Registered before every route so it
+  // runs ahead of `requirePactlyAuth`. `/health` is not covered.
+  // Issue #360: the one page that may be framed. It is served here so its
+  // `frame-ancestors` can list this shop's origins; every other route keeps
+  // `X-Frame-Options: DENY` and the site policy's `frame-ancestors 'none'`.
+  let embedHtmlCache: { html: string; expires: number } | undefined;
+  const loadEmbedHtml = async (): Promise<string> => {
+    if (options.embed?.loadEmbedHtml) return options.embed.loadEmbedHtml();
+    if (embedHtmlCache && embedHtmlCache.expires > Date.now()) return embedHtmlCache.html;
+    // The built page ships with the function (`vercel.json` includeFiles);
+    // fetching it from the site is the fallback for local development.
+    for (const path of ["frontend/dist/embed.html", "../frontend/dist/embed.html"]) {
+      const html = await readFile(resolvePath(process.cwd(), path), "utf8").catch(() => undefined);
+      if (html) {
+        embedHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+        return html;
+      }
+    }
+    const origin = (config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+    const response = await fetch(`${origin}/embed.html`, { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`embed.html unavailable (${response.status})`);
+    const html = await response.text();
+    embedHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  // Registered ahead of the API's header middleware (see below), so it takes
+  // the discovery limit here.
+  app.use("/embed/*", discoveryRateLimit(rateLimit));
+  app.get("/embed/:id", async (c) => {
+    let html: string;
+    try {
+      html = renderEmbedHtml(await loadEmbedHtml());
+    } catch {
+      c.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+      c.header("X-Content-Type-Options", "nosniff");
+      c.header("Retry-After", "30");
+      return c.text("Widget unavailable", 503);
+    }
+    const ancestors = await frameAncestorsFor(db, c.req.param("id"));
+    c.header("Content-Security-Policy", embedContentSecurityPolicy(ancestors));
+    // Registered before the API-wide header middleware on purpose: this is the
+    // one response that must not carry `X-Frame-Options: DENY`.
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cache-Control", "public, s-maxage=30");
+    return c.html(html);
+  });
+  // Issue #361: link previews, robots and the sitemap. Reached through the
+  // rewrites in `vercel.json`; never changes state.
+  const seoCache = new SeoCache();
+  const seoOrigin = (options.seo?.publicOrigin ?? config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+  let indexHtmlCache: { html: string; expires: number } | undefined;
+  const loadIndexHtml = async (): Promise<string> => {
+    if (options.seo?.loadIndexHtml) return options.seo.loadIndexHtml();
+    if (indexHtmlCache && indexHtmlCache.expires > Date.now()) return indexHtmlCache.html;
+    // The built page ships with the function (`vercel.json` includeFiles), so
+    // a preview deployment tags its own page; fetching it is the fallback.
+    for (const path of ["frontend/dist/index.html", "../frontend/dist/index.html"]) {
+      const html = await readFile(resolvePath(process.cwd(), path), "utf8").catch(() => undefined);
+      if (html) {
+        indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+        return html;
+      }
+    }
+    const response = await fetch(`${seoOrigin}/index.html`, { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`index.html unavailable (${response.status})`);
+    const html = await response.text();
+    indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  const sendSeo = (c: Context<{ Variables: Variables }>, result: { status: number; headers: Record<string, string>; body: string }) => {
+    // This handler answers with the app's own page and is also reachable
+    // directly under `/api/`, where the site's header rule does not apply:
+    // it carries the site policy itself so the page can never be framed.
+    c.header("Content-Security-Policy", embedContentSecurityPolicy("'none'"));
+    c.header("X-Frame-Options", "DENY");
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    for (const [name, value] of Object.entries(result.headers)) c.header(name, value);
+    return c.body(result.body, result.status as 200);
+  };
+  // These routes sit in front of the API's own headers middleware (its CSP
+  // would block the page's scripts), so they take the discovery limit here.
+  app.use("/seo/*", discoveryRateLimit(rateLimit));
+  app.get("/seo/provider/:id", async (c) => {
+    try {
+      return sendSeo(c, await renderProviderPage(db, c.req.param("id"), seoOrigin, await loadIndexHtml(), seoCache));
+    } catch {
+      // Never break the page for the sake of a preview: serve it untagged.
+      c.header("Retry-After", "30");
+      return c.text("Preview unavailable", 503);
+    }
+  });
+  app.get("/seo/sitemap.xml", async (c) => sendSeo(c, await renderSitemap(db, seoOrigin, seoCache)));
+  app.get("/seo/robots.txt", (c) => sendSeo(c, renderRobots(seoOrigin)));
 
   // Security headers on every response. The API only ever answers with data,
   // so its own policy lets a browser load nothing from it.
@@ -615,27 +843,51 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
     c.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
-    if (servedOverHttps(c, options.trustProxy ?? config.trustProxy)) {
+    if (servedOverHttps(c, trustProxy)) {
       c.header("Strict-Transport-Security", "max-age=31536000");
     }
   });
 
   // Runs inside the header middleware above, so preflights get those too.
-  app.use("*", corsAllowlist(options.allowedOrigins ?? config.allowedOrigins));
+  app.use("*", corsAllowlist(allowedOrigins));
+
+  // Issue #279: request id, structured log context and HTTP metrics. The id
+  // is always generated here: a caller-supplied id would end up in an audit
+  // log that can never be edited.
+  app.use("*", async (c, next) => {
+    const startedAt = Date.now();
+    const requestId = randomUUID();
+    c.set("requestId", requestId);
+    c.header("X-Request-Id", requestId);
+    await runWithRequestId(requestId, () =>
+      requestLogStorage.run({ requestId }, async () => {
+        try {
+          await next();
+        } finally {
+          const route = (c.req as unknown as { routePath?: string }).routePath ?? "not_found";
+          const status = String(resolveStatus(c));
+          defaultMetrics.incCounter("pactly_http_requests_total", { route, status });
+          defaultMetrics.observeHistogram("pactly_http_request_duration_seconds", (Date.now() - startedAt) / 1000, { route });
+        }
+      }),
+    );
+    c.header("X-Request-Id", requestId);
+  });
 
   // Every route above handles its own typed failures and returns the
   // `{code, message}` envelope itself; this is only the backstop for a
   // failure none of them anticipated -- still the same envelope, never
   // Hono's own default plain-text 500.
   app.onError((error, c) => {
-    console.error("[app] unhandled error", error);
-    return c.json({ code: "internal_error", message: "Something went wrong. Please try again." }, 500);
+    const requestId = c.get("requestId");
+    logger.error("[app] unhandled error", { requestId, error });
+    return c.json({ code: "internal_error", message: "Something went wrong. Please try again.", requestId }, 500);
   });
 
   // Refuses work the process may not live long enough to finish. Requests
   // already past this point are waited for before the database closes.
   app.use("*", async (c, next) => {
-    if (!options.isShuttingDown?.()) return next();
+    if (!isShuttingDown()) return next();
     c.header("Retry-After", String(SHUTDOWN_RETRY_AFTER_SECONDS));
     if (c.req.path === "/health") return c.json({ status: "shutting_down" }, 503);
     return c.json({ code: "SHUTTING_DOWN", message: "Pactly is restarting. Please try again in a moment." }, 503);
@@ -644,25 +896,103 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
   // same `{code, message}` envelope). Registered before every route so it
   // runs ahead of `requirePactlyAuth`. `/health` is not covered.
-  const rateLimit: RateLimitSettings = {
-    discovery: { max: config.rateLimitDiscoveryMax, windowSeconds: config.rateLimitWindowSeconds },
-    booking: { max: config.rateLimitBookingMax, windowSeconds: config.rateLimitWindowSeconds },
-    sponsorDeployment: { max: config.rateLimitSponsorDeployMax, windowSeconds: config.rateLimitWindowSeconds },
-    sponsorWallet: { max: config.rateLimitSponsorWalletMax, windowSeconds: config.rateLimitWindowSeconds },
-    trustProxy: config.trustProxy,
-    ...options.rateLimit,
-  };
   applyRateLimits(app, rateLimit);
 
-  // Always generated here: a caller-supplied id would end up in a log that can
-  // never be edited.
-  app.use("*", (c, next) => {
-    const requestId = randomUUID();
-    c.header("X-Request-Id", requestId);
-    return runWithRequestId(requestId, next);
-  });
-
   app.get("/health", (c) => c.json({ status: "ok" }));
+
+  // Issue #279: readiness checks the database, escrow configuration, RPC and
+  // anchor reachability separately, each with a short timeout. The result is
+  // cached briefly so the public route cannot multiply outbound requests, and
+  // a failed check only reports a generic reason.
+  const READINESS_CACHE_MS = options.readiness?.cacheMs ?? 10_000;
+  let readinessCache: { at: number; ready: boolean; checks: Record<string, { ok: boolean; error?: string }> } | undefined;
+  const readinessHandler = async (c: Context<{ Variables: Variables }>) => {
+    if (readinessCache && Date.now() - readinessCache.at < READINESS_CACHE_MS) {
+      const { ready, checks } = readinessCache;
+      return c.json({ status: ready ? "ready" : "not_ready", checks }, ready ? 200 : 503);
+    }
+    const timeoutMs = options.readiness?.timeoutMs ?? 1_000;
+    const fetchImpl = options.readiness?.fetchImpl ?? fetch;
+    const withTimeout = async (fn: () => Promise<boolean>): Promise<{ ok: boolean; error?: string }> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timed out")), timeoutMs);
+        });
+        const ok = await Promise.race([fn(), timeout]);
+        return ok ? { ok: true } : { ok: false, error: "unhealthy" };
+      } catch {
+        return { ok: false, error: "unreachable" };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const database = await (async () => {
+      try {
+        if (options.readiness?.checkDatabase) {
+          return (await options.readiness.checkDatabase()) ? { ok: true } : { ok: false, error: "unavailable" };
+        }
+        await db.all(sql`SELECT 1`);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "unavailable" };
+      }
+    })();
+
+    const escrowConfig = (() => {
+      if (options.readiness?.checkEscrowConfig) {
+        return options.readiness.checkEscrowConfig() ? { ok: true } : { ok: false, error: "incomplete" };
+      }
+      const complete = Boolean(
+        config.escrowContractId &&
+          config.trustlessWorkApiUrl &&
+          config.trustlessWorkApiKey &&
+          config.trustlessWorkPlatformAddress,
+      );
+      return complete ? { ok: true } : { ok: false, error: "incomplete" };
+    })();
+
+    const rpc = await withTimeout(async () => {
+      const response = await fetchImpl(config.sorobanRpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
+      });
+      return response.ok;
+    });
+
+    const anchor = await withTimeout(async () => {
+      const response = await fetchImpl(`https://${config.anchorHomeDomain}/.well-known/stellar.toml`, { method: "GET" });
+      return response.ok;
+    });
+
+    const checks = { database, escrowConfig, rpc, anchor };
+    const ready = Object.values(checks).every((check) => check.ok);
+    readinessCache = { at: Date.now(), ready, checks };
+    return c.json({ status: ready ? "ready" : "not_ready", checks }, ready ? 200 : 503);
+  };
+  app.get("/ready", readinessHandler);
+  app.get("/readiness", readinessHandler);
+
+  // Issue #279: Prometheus metrics route protected by a token or an IP
+  // allowlist. With neither configured, the route is hidden (404).
+  app.get("/metrics", (c) => {
+    const configuredToken = options.metricsToken ?? config.metricsToken;
+    const allowlist = options.metricsAllowlist ?? config.metricsAllowlist;
+    const supplied = c.req.header("x-metrics-token") ??
+      c.req.header("Authorization")?.replace(/^bearer\s+/i, "");
+    const tokenOk = Boolean(configuredToken) && typeof supplied === "string" && constantTimeEqual(supplied, configuredToken);
+    let ipAllowed = false;
+    if (allowlist.length > 0) {
+      const candidate = clientIp(c, trustProxy);
+      ipAllowed = candidate !== "unknown" && allowlist.includes(candidate);
+    }
+    if (!tokenOk && !ipAllowed) {
+      return c.json({ code: "NOT_FOUND", message: "Not found." }, 404);
+    }
+    return c.body(defaultMetrics.render(), 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
+  });
 
   /** Pactly's own login, step one: a wallet asks for a challenge to sign. */
   app.post("/auth/challenge", async (c) => {
@@ -798,10 +1128,10 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     if (!xdr) return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
     try {
       const call = classifySponsoredCall(xdr, wallet, clientIp(c, rateLimit.trustProxy));
-      if (options.passkeySponsorAvailable === false) {
+      if (!passkeySponsorAvailable) {
         throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "Sponsorship is unavailable on this deployment.", 503);
       }
-      return c.json(await (options.submitSponsoredWallet ?? submitPasskeyKitXdr)(db, call));
+      return c.json(await submitSponsoredWallet(db, call));
     } catch (error) {
       if (error instanceof SponsorPolicyError) {
         return c.json({ code: error.code, message: error.message }, error.status);
@@ -816,14 +1146,14 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   app.on("POST", ["/auth/passkey-kit/session/options", "/auth/passkey-kit/session/verify"], bodyLimit({
     maxSize: 16_384, onError: c => c.json({ code: "invalid_request", message: "Assertion is too large." }, 413),
   }), async (c) => {
-    if (options.walletLoginAvailable === false) {
+    if (!walletLoginAvailable) {
       return c.json({ code: "WALLET_LOGIN_UNAVAILABLE", message: "Wallet login needs persistent storage." }, 503);
     }
     const body = await c.req.json().catch(() => null);
     const contractId = typeof body?.contractId === "string" ? body.contractId : "";
-    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
-    const store = options.rateLimit?.store ?? defaultRateLimitStore;
-    const now = (options.rateLimit?.now ?? Date.now)();
+    const ip = clientIp(c, rateLimit.trustProxy);
+    const store = rateLimit.store;
+    const now = rateLimit.now();
     const window = store.hit(`wallet-login-request:${ip}`, 60_000, now);
     if (window.count > 30) {
       c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
@@ -832,7 +1162,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     try {
       if (c.req.path.endsWith("/options")) {
         return c.json(await beginWalletLogin(db, contractId,
-          typeof body?.credentialId === "string" ? body.credentialId : "", ip, options.walletLoginDeps ?? {}));
+          typeof body?.credentialId === "string" ? body.credentialId : "", ip, walletLoginDeps));
       }
       const loginId = typeof body?.loginId === "string" ? body.loginId : "";
       const response: unknown = body?.response;
@@ -840,7 +1170,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         return c.json({ code: "invalid_request", message: "A sign-in challenge and assertion are required." }, 400);
       }
       const verified = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
-        ip, options.walletLoginDeps ?? {});
+        ip, walletLoginDeps);
       return c.json({ ...await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")), contractId: verified.contractId }, 201);
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
@@ -855,9 +1185,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   });
 
   app.post("/auth/renew", async (c) => {
-    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
-    const store = options.rateLimit?.store ?? defaultRateLimitStore;
-    const now = (options.rateLimit?.now ?? Date.now)();
+    const ip = clientIp(c, rateLimit.trustProxy);
+    const store = rateLimit.store;
+    const now = rateLimit.now();
     const window = store.hit(`auth-renew:${ip}`, 60_000, now);
     if (window.count > 30) {
       c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
@@ -942,6 +1272,30 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * `404 NO_CUSTODIAL_ACCOUNT` `/me/sign` gives. Either flag still false
    * kicks the readiness job off again in the background -- the response
    * itself never waits on friendbot or the network. */
+  // Issue #360: the origins a shop lets frame its booking widget.
+  app.get("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    return c.json({ origins: await listEmbedOrigins(db, profile.id), providerId: profile.id });
+  });
+  app.post("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      return c.json(await addShopEmbedOrigin(db, profile.id, body?.origin), 201);
+    } catch (error) {
+      if (error instanceof InvalidEmbedOriginError) return c.json({ code: "INVALID_ORIGIN", message: error.message }, 400);
+      if (error instanceof TooManyEmbedOriginsError) return c.json({ code: "TOO_MANY_ORIGINS", message: error.message }, 409);
+      throw error;
+    }
+  });
+  app.delete("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    return c.json(await removeShopEmbedOrigin(db, profile.id, c.req.query("origin")));
+  });
+
   app.get("/me/account", requirePactlyAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
     const user = await getUserByWalletAddress(db, walletAddress);
@@ -964,8 +1318,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * JWT names (there is no wallet field in the body to substitute). */
   app.post("/me/sign", requirePactlyAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
-    const now = options.rateLimit?.now?.() ?? Date.now();
-    const limit = (options.rateLimit?.store ?? defaultRateLimitStore).hit(`custodial-sign:${walletAddress}`, 60_000, now);
+    const now = rateLimit.now();
+    const limit = rateLimit.store.hit(`custodial-sign:${walletAddress}`, 60_000, now);
     if (limit.count > 30) {
       c.header("Retry-After", String(Math.ceil((limit.resetAtMs - now) / 1_000)));
       return c.json({ code: "SIGNING_RATE_LIMITED", message: "Too many signing requests. Try again shortly." }, 429);
@@ -984,7 +1338,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const decision = await classifySigningRequest(
-        db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
+        db, walletAddress, unsignedXdr, passkeyContractId, resolvedLocalDepositDeps.tomlFetch ?? resolvedLocalDepositDeps.fetchImpl,
       );
       if (decision.freshAssertion) {
         const token = c.req.header(ASSERTION_HEADER);
@@ -1019,7 +1373,10 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * -- only a cold cache plus a down anchor is a `503`. */
   app.get("/rate", async (c) => {
     try {
-      const rate = await getTryRate({ fetchImpl: rateFetchImpl });
+      const { value: rate, fetchedAtMs, stale } = await getTryRate({ fetchImpl: resolvedRateFetchImpl, store: cacheStore });
+      const now = Date.now();
+      c.header("Cache-Control", `public, max-age=60${stale ? ", must-revalidate" : ""}`);
+      c.header("Age", String(Math.max(0, Math.floor((now - fetchedAtMs) / 1000))));
       return c.json(rate);
     } catch (error) {
       if (error instanceof RateUnavailableError) {
@@ -1071,10 +1428,19 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     ]);
 
     const status = booking.escrowState === "released" ? "released" : booking.escrowState === "refunded" ? "cancelled" : "locked";
+    // Issue #245: a split resolution is shown on the proof page, with each
+    // side's amount. The proof already publishes the deposit, so the shares
+    // are public too.
+    const decision = booking.escrowState === "released" ? await getEscrowDisputeResolution(db, booking.id) : undefined;
+    const resolution =
+      decision?.outcome === "split"
+        ? { outcome: "split" as const, clientAmount: decision.clientAmount, providerAmount: decision.providerAmount }
+        : null;
 
     return c.json({
       id: booking.id,
       status,
+      resolution,
       shop: {
         displayName: profile?.displayName ?? "",
         title: profile?.title ?? "",
@@ -1166,7 +1532,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       // confirms is genuinely the anchor's current one. It is still a plain
       // read -- no hold, no booking, no escrow state is touched.
       const refresh = c.req.query("refresh") === "1";
-      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh });
+      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh, store: cacheStore });
       return c.json(quote);
     } catch (error) {
       if (error instanceof AnchorQuoteUnsupportedError) {
@@ -1727,6 +2093,166 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
+  /** Issue #347: holds every occurrence of a weekly series atomically and
+   * returns each occurrence's own deposit, balance and cancellation deadline. */
+  app.post("/bookings/series/hold", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const providerId =
+      typeof body?.providerId === "string"
+        ? body.providerId
+        : typeof body?.providerProfileId === "string"
+          ? body.providerProfileId
+          : undefined;
+    const slotStartsAt =
+      typeof body?.slotStartsAt === "number"
+        ? body.slotStartsAt
+        : typeof body?.firstStartsAt === "number"
+          ? body.firstStartsAt
+          : undefined;
+    const occurrenceCount =
+      typeof body?.occurrenceCount === "number"
+        ? body.occurrenceCount
+        : typeof body?.weeks === "number"
+          ? body.weeks
+          : undefined;
+    const intervalWeeks = typeof body?.intervalWeeks === "number" ? body.intervalWeeks : undefined;
+    const clientEmail = typeof body?.clientEmail === "string" ? body.clientEmail : undefined;
+    const intakeAnswers: unknown = body?.intakeAnswers;
+    if (!providerId || slotStartsAt === undefined || occurrenceCount === undefined) {
+      return c.json(
+        { code: "invalid_request", message: "providerId, slotStartsAt and occurrenceCount are required." },
+        400,
+      );
+    }
+    if (!Number.isInteger(slotStartsAt)) {
+      return c.json({ code: "invalid_request", message: "slotStartsAt must be an integer number of epoch seconds." }, 400);
+    }
+    if (!Number.isInteger(occurrenceCount)) {
+      return c.json({ code: "invalid_request", message: "occurrenceCount must be an integer." }, 400);
+    }
+    if (intervalWeeks !== undefined && !Number.isInteger(intervalWeeks)) {
+      return c.json({ code: "invalid_request", message: "intervalWeeks must be an integer." }, 400);
+    }
+    try {
+      const result = await holdSeries(db, {
+        providerProfileId: providerId,
+        clientWalletAddress: c.get("walletAddress"),
+        slotStartsAt,
+        occurrenceCount,
+        intervalWeeks,
+        clientEmail,
+        intakeAnswers,
+      });
+      return c.json(result, 201);
+    } catch (error) {
+      if (error instanceof ProviderNotFoundError) {
+        return c.json({ code: "PROVIDER_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof BookingsPausedError) {
+        return c.json({ code: "BOOKINGS_PAUSED", message: error.message }, 409);
+      }
+      if (error instanceof InvalidSeriesInputError) {
+        return c.json({ code: "invalid_request", message: error.message }, 400);
+      }
+      if (error instanceof SeriesTooLargeError) {
+        return c.json({ code: "SERIES_TOO_LARGE", message: error.message }, 400);
+      }
+      if (error instanceof TooManyHoldsError) {
+        return c.json({ code: "TOO_MANY_HOLDS", message: error.message }, 429);
+      }
+      if (error instanceof SeriesConflictError) {
+        return c.json(
+          {
+            code: "SERIES_CONFLICT",
+            message: error.message,
+            details: { conflicts: error.conflicts, dates: error.dates },
+          },
+          409,
+        );
+      }
+      if (error instanceof SlotUnavailableError) {
+        return c.json({ code: "SLOT_UNAVAILABLE", message: error.message }, 409);
+      }
+      if (error instanceof SlotTakenError) {
+        return c.json({ code: "SLOT_TAKEN", message: error.message, details: { sameDaySlots: error.sameDaySlots } }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #347: the series and every occurrence's own state. */
+  app.get("/bookings/series/:id", requirePactlyAuth, async (c) => {
+    const seriesId = c.req.param("id");
+    if (!seriesId) {
+      return c.json({ code: "invalid_request", message: "series id is required." }, 400);
+    }
+    try {
+      const view = await getBookingSeries(db, seriesId, c.get("walletAddress"));
+      return c.json(view);
+    } catch (error) {
+      if (error instanceof SeriesNotFoundError) {
+        return c.json({ code: "SERIES_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #347: one native `create_bookings` call locks every occurrence.
+   * On Trustless Work the route refuses with SERIES_LOCK_UNSUPPORTED before
+   * any escrow is built, so no partial series escrows can exist. */
+  app.post("/bookings/series/:id/lock", requirePactlyAuth, idempotency, async (c) => {
+    const seriesId = c.req.param("id");
+    if (!seriesId) {
+      return c.json({ code: "invalid_request", message: "series id is required." }, 400);
+    }
+    try {
+      const result = await lockSeries(db, seriesId, c.get("walletAddress"), {
+        ...(options.seriesEscrowProvider !== undefined ? { escrowProvider: options.seriesEscrowProvider } : {}),
+        ...(options.seriesNativeContractId !== undefined ? { nativeContractId: options.seriesNativeContractId } : {}),
+        ...(options.seriesNativeSigner !== undefined ? { signer: options.seriesNativeSigner } : {}),
+        ...(options.seriesNativeCreateBookings !== undefined ? { createBookings: options.seriesNativeCreateBookings } : {}),
+        ...(options.seriesNativeChainDeps !== undefined ? { chainDeps: options.seriesNativeChainDeps } : {}),
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof SeriesNotFoundError) {
+        return c.json({ code: "SERIES_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof SeriesLockUnsupportedError) {
+        return c.json({ code: "SERIES_LOCK_UNSUPPORTED", message: error.message }, 409);
+      }
+      if (error instanceof SeriesLockConfigError) {
+        return c.json({ code: "SERIES_LOCK_UNAVAILABLE", message: error.message }, 503);
+      }
+      if (error instanceof SeriesLockSignerRequiredError) {
+        return c.json({ code: "SERIES_LOCK_SIGNER_REQUIRED", message: error.message }, 409);
+      }
+      if (error instanceof BookingHoldExpiredError) {
+        return c.json({ code: "HOLD_EXPIRED", message: error.message }, 409);
+      }
+      if (error instanceof IntakeAnswersIncompleteError) {
+        return c.json({ code: "INTAKE_INCOMPLETE", message: error.message, details: { questions: error.questions } }, 409);
+      }
+      if (error instanceof SlotInPastError) {
+        return c.json({ code: "SLOT_IN_PAST", message: error.message }, 409);
+      }
+      if (error instanceof SeriesConflictError) {
+        return c.json(
+          {
+            code: "SERIES_CONFLICT",
+            message: error.message,
+            details: { conflicts: error.conflicts, dates: error.dates },
+          },
+          409,
+        );
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
   /** Rescheduling a locked booking: the client's own booking, still inside
    * its free-cancellation window, moves to another open slot of the same
    * shop. Only the slot and cancellation deadline change -- the escrow
@@ -1743,6 +2269,11 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const view = await rescheduleLockedBooking(db, bookingId, c.get("walletAddress"), slotStartsAt);
+      // The change is already complete: a failing mail transport must not
+      // turn it into an error.
+      await notifyBooking(db, emailTransport, "booking-rescheduled", bookingId).catch((error: unknown) => {
+        console.error("[app] booking notification email failed", error instanceof Error ? error.message : String(error));
+      });
       return c.json(view);
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -2095,26 +2626,23 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         );
       }
 
-      const nativeContractId = options.nativeContractId ?? config.escrowContractId;
-      if (nativeContractId && booking.escrowContractId === nativeContractId) {
+      const reconcileNativeContractId = nativeContractId;
+      if (reconcileNativeContractId && booking.escrowContractId === reconcileNativeContractId) {
         const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
-        const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
         await runNativeReconcilerOnce({
           db,
           bookingId,
           now,
-          nativeContractId,
-          readBookings: options.nativeReconcilerRead ?? liveReadNativeBookings(nativeContractId),
+          nativeContractId: reconcileNativeContractId,
+          readBookings: nativeReconcilerRead,
         });
       } else {
         await runReconcilerOnce({
           db,
           bookingId,
           now,
-          listEscrows: options.reconcilerListEscrows ?? realListEscrows(),
-          ...(options.reconcilerPlatformAddress !== undefined
-            ? { platformAddress: options.reconcilerPlatformAddress }
-            : {}),
+          listEscrows: reconcilerListEscrows,
+          platformAddress: reconcilerPlatformAddress,
         });
       }
       return c.json(await getBookingView(db, bookingId, c.get("walletAddress"), now));
@@ -2244,11 +2772,14 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof AnchorAuthError) {
       return c.json({ code: "ANCHOR_AUTH_FAILED", message: "The wallet signature did not match. Try again." }, 401);
     }
+    if (error instanceof Sep12FieldValidationError) {
+      return c.json({ code: "INVALID_IDENTITY_FIELDS", message: error.message }, 400);
+    }
     if (error instanceof AnchorKycError) {
       return c.json({ code: "ANCHOR_KYC_FAILED", message: error.message }, 502);
     }
     if (error instanceof AnchorDepositError) {
-      console.error("[app] SEP-6 deposit refused", error.message);
+      logger.warn("[app] SEP-6 deposit refused", { error: error.message });
       return c.json(
         {
           code: "ANCHOR_DEPOSIT_FAILED",
@@ -2261,6 +2792,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the local-currency rail just now." }, 503);
+    }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this deposit can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
     }
     if (error instanceof SandboxOnlyError) {
       return c.json({ code: "NOT_FOUND", message: error.message }, 404);
@@ -2275,7 +2813,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "PAYMENT_FAILED", message: "Getting your wallet ready did not go through." }, 502);
     }
     if (error instanceof PaymentUnavailableError) {
-      console.error("[app] Stellar payment unavailable", error.message);
+      logger.warn("[app] Stellar payment unavailable", { error: error.message });
       return c.json({ code: "PAYMENT_UNAVAILABLE", message: "We couldn't reach the network just now." }, 503);
     }
     return undefined;
@@ -2326,7 +2864,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       await ensureCustodialReady(c.get("walletAddress"));
-      const result = await beginBookingAnchorAuth(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      const result = await beginBookingAnchorAuth(db, bookingId, c.get("walletAddress"), resolvedLocalDepositDeps);
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2346,7 +2884,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
     }
     try {
-      await completeBookingAnchorAuth(db, bookingId, c.get("walletAddress"), signedXdr, localDepositDeps);
+      await completeBookingAnchorAuth(db, bookingId, c.get("walletAddress"), signedXdr, resolvedLocalDepositDeps);
       return c.json({ ok: true });
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2365,9 +2903,12 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       await ensureCustodialReady(c.get("walletAddress"));
       const result = await openLocalDeposit(db, bookingId, c.get("walletAddress"), {
-        ...localDepositDeps,
+        ...resolvedLocalDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2389,9 +2930,12 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       await ensureCustodialReady(c.get("walletAddress"));
       const result = await openInteractiveLocalDeposit(db, bookingId, c.get("walletAddress"), {
-        ...localDepositDeps,
+        ...resolvedLocalDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2409,7 +2953,10 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       await ensureCustodialReady(c.get("walletAddress"));
       const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
-      const result = await retryFailedDeposit(db, booking, c.get("walletAddress"), localDepositDeps);
+      const result = await retryFailedDeposit(db, booking, c.get("walletAddress"), resolvedLocalDepositDeps);
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2431,9 +2978,12 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     const confirmedQuote = parseConfirmedQuote(body);
     try {
       const result = await submitLocalDepositTrustline(db, bookingId, c.get("walletAddress"), signedXdr, {
-        ...localDepositDeps,
+        ...resolvedLocalDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2448,7 +2998,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
-      const result = await readLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      const result = await readLocalDeposit(db, bookingId, c.get("walletAddress"), resolvedLocalDepositDeps);
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2463,7 +3013,50 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
-      const result = await simulateLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      const result = await simulateLocalDeposit(db, bookingId, c.get("walletAddress"), resolvedLocalDepositDeps);
+      return c.json(result);
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for the local-currency deposit.
+  // ---------------------------------------------------------------------
+
+  app.get("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), resolvedLocalDepositDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: resolvedLocalDepositDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    try {
+      const result = await submitLocalDepositIdentity(db, bookingId, c.get("walletAddress"), fields, {
+        ...resolvedLocalDepositDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2511,6 +3104,125 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       .orderBy(desc(waitlistEvents.createdAt));
     const merged = [...events, ...offers].sort((a, b) => b.createdAt - a.createdAt);
     return c.json({ events: merged });
+  });
+
+  // Issue #277: server-sent events. EventSource cannot send an Authorization
+  // header, so the token may also arrive in `?token=`.
+  async function authenticateStream(c: Context<{ Variables: Variables }>): Promise<
+    { walletAddress: string; tokenExpiresAt?: number } | { error: Response }
+  > {
+    const token = extractStreamToken(c);
+    if (!token) {
+      return { error: c.json({ code: "unauthorized", message: "Sign in required." }, 401) };
+    }
+    try {
+      const result = await verifyPactlyJwt(token);
+      if (!touchPactlySession(db, result.sessionId, result.walletAddress)) {
+        return { error: c.json({ code: "unauthorized", message: "Sign in required." }, 401) };
+      }
+      const expiry = jwtExpiryMs(token);
+      return { walletAddress: result.walletAddress, ...(expiry !== undefined ? { tokenExpiresAt: expiry } : {}) };
+    } catch (error) {
+      if (error instanceof PactlyJwtError) {
+        return { error: c.json({ code: "unauthorized", message: "Sign in required." }, 401) };
+      }
+      throw error;
+    }
+  }
+
+  const streamingEnabled = options.streaming ?? true;
+  const streamOptions = {
+    ...(options.streamHeartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.streamHeartbeatIntervalMs } : {}),
+    ...(options.streamPollIntervalMs !== undefined ? { pollIntervalMs: options.streamPollIntervalMs } : {}),
+    ...(options.streamMaxConnectionsPerWallet !== undefined
+      ? { maxConnectionsPerWallet: options.streamMaxConnectionsPerWallet }
+      : {}),
+  };
+
+  app.get("/me/stream", async (c) => {
+    if (!streamingEnabled) {
+      return c.json(
+        { code: "STREAM_UNAVAILABLE", message: "Live updates are not available in this deployment. Use polling." },
+        503,
+      );
+    }
+    const auth = await authenticateStream(c);
+    if ("error" in auth) return auth.error;
+    return createStreamResponse(c, { db, ...auth, ...streamOptions });
+  });
+
+  app.get("/bookings/:id/stream", async (c) => {
+    if (!streamingEnabled) {
+      return c.json(
+        { code: "STREAM_UNAVAILABLE", message: "Live updates are not available in this deployment. Use polling." },
+        503,
+      );
+    }
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const auth = await authenticateStream(c);
+    if ("error" in auth) return auth.error;
+    if (!(await walletIsBookingParty(db, bookingId, auth.walletAddress))) {
+      return c.json({ code: "BOOKING_NOT_FOUND", message: "No booking was found with that id." }, 404);
+    }
+    return createStreamResponse(c, { db, ...auth, bookingId, ...streamOptions });
+  });
+
+  // Issue #278: notification preferences and signed unsubscribe link.
+  app.get("/me/notifications/preferences", requirePactlyAuth, async (c) => {
+    return c.json(await getNotificationPreferences(db, c.get("walletAddress")));
+  });
+  app.get("/me/notification-preferences", requirePactlyAuth, async (c) => {
+    return c.json(await getNotificationPreferences(db, c.get("walletAddress")));
+  });
+  app.put("/me/notifications/preferences", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const kind = typeof body?.kind === "string" ? body.kind : undefined;
+    const enabled = typeof body?.enabled === "boolean" ? body.enabled : undefined;
+    if (!kind || enabled === undefined) {
+      return c.json({ code: "invalid_request", message: "kind and enabled are required." }, 400);
+    }
+    try {
+      const view = await setNotificationPreference(db, c.get("walletAddress"), kind, enabled);
+      return c.json(view);
+    } catch (error) {
+      if (error instanceof TypeError) {
+        return c.json({ code: "INVALID_KIND", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+  app.put("/me/notification-preferences", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const kind = typeof body?.kind === "string" ? body.kind : undefined;
+    const enabled = typeof body?.enabled === "boolean" ? body.enabled : undefined;
+    if (!kind || enabled === undefined) {
+      return c.json({ code: "invalid_request", message: "kind and enabled are required." }, 400);
+    }
+    try {
+      return c.json(await setNotificationPreference(db, c.get("walletAddress"), kind, enabled));
+    } catch (error) {
+      if (error instanceof TypeError) {
+        return c.json({ code: "INVALID_KIND", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+  app.get("/notifications/unsubscribe", async (c) => {
+    const token = c.req.query("token") ?? "";
+    const verified = verifyUnsubscribeToken(token);
+    if (!verified) {
+      return c.json({ code: "INVALID_TOKEN", message: "This unsubscribe link is not valid." }, 400);
+    }
+    const view: NotificationPreferencesView = await setNotificationPreference(
+      db,
+      verified.walletAddress,
+      verified.kind,
+      false,
+    );
+    return c.json({ ok: true, ...view });
   });
 
   /** Issue #67: the signed-in shop downloads its own bookings as CSV for a
@@ -2654,15 +3366,25 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof XdrMismatchError) {
       return c.json({ code: "XDR_MISMATCH", message: error.message }, 409);
     }
+    if (error instanceof Sep12FieldValidationError) {
+      return c.json({ code: "INVALID_IDENTITY_FIELDS", message: error.message }, 400);
+    }
     if (error instanceof AnchorKycError) {
       return c.json({ code: "ANCHOR_KYC_FAILED", message: "The anchor could not verify this wallet just now." }, 502);
     }
     if (error instanceof AnchorDepositError) {
-      console.error("[app] SEP-6 withdraw refused", error.message);
+      logger.warn("[app] SEP-6 withdraw refused", { error: error.message });
       return c.json({ code: "ANCHOR_WITHDRAW_FAILED", message: "The cash-out could not be started." }, 502);
     }
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the cash-out rail just now." }, 503);
+    }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this cash-out can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
     }
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
       return c.json({ code: "QUOTE_UNAVAILABLE", message: "We couldn't check the cash-out limits just now." }, 503);
@@ -2674,7 +3396,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "PAYMENT_FAILED", message: "The cash-out payment was not accepted." }, 502);
     }
     if (error instanceof PaymentUnavailableError) {
-      console.error("[app] cash-out payment unavailable", error.message);
+      logger.warn("[app] cash-out payment unavailable", { error: error.message });
       return c.json({ code: "PAYMENT_UNAVAILABLE", message: "We couldn't reach the network just now." }, 503);
     }
     return undefined;
@@ -2682,7 +3404,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
 
   app.post("/me/provider/anchor/challenge", requirePactlyAuth, async (c) => {
     try {
-      return c.json(await beginCashOutAnchorAuth(db, c.get("walletAddress"), cashOutDeps));
+      return c.json(await beginCashOutAnchorAuth(db, c.get("walletAddress"), resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2697,7 +3419,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
     }
     try {
-      await completeCashOutAnchorAuth(db, c.get("walletAddress"), signedXdr, cashOutDeps);
+      await completeCashOutAnchorAuth(db, c.get("walletAddress"), signedXdr, resolvedCashOutDeps);
       return c.json({ ok: true });
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
@@ -2708,7 +3430,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
 
   app.get("/me/provider/cash-out/balance", requirePactlyAuth, async (c) => {
     try {
-      return c.json(await getCashOutBalance(db, c.get("walletAddress"), cashOutDeps));
+      return c.json(await getCashOutBalance(db, c.get("walletAddress"), resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2733,7 +3455,46 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "amount is required." }, 400);
     }
     try {
-      return c.json(await startCashOut(db, c.get("walletAddress"), amount, cashOutDeps));
+      return c.json(await startCashOut(db, c.get("walletAddress"), amount, resolvedCashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for provider cash-out. Registered
+  // before `/:id` so the literal `/identity` route is never shadowed.
+  // ---------------------------------------------------------------------
+
+  app.get("/me/provider/cash-out/identity", requirePactlyAuth, async (c) => {
+    try {
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), resolvedCashOutDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: resolvedCashOutDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/me/provider/cash-out/identity", requirePactlyAuth, idempotency, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    if (!amount) {
+      return c.json({ code: "invalid_request", message: "amount is required." }, 400);
+    }
+    try {
+      const result = await submitCashOutIdentity(db, c.get("walletAddress"), amount, fields, {
+        ...resolvedCashOutDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
+      return c.json(result);
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2752,7 +3513,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
     }
     try {
-      return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, cashOutDeps));
+      return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2766,7 +3527,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "cash-out id is required." }, 400);
     }
     try {
-      return c.json(await getCashOut(db, c.get("walletAddress"), id, cashOutDeps));
+      return c.json(await getCashOut(db, c.get("walletAddress"), id, resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2804,12 +3565,12 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         now,
         ...(reconcilePaymentDeps.resolveUsdcAsset
           ? {}
-          : cashOutDeps.resolveUsdcAsset
-            ? { resolveUsdcAsset: cashOutDeps.resolveUsdcAsset }
+          : resolvedCashOutDeps.resolveUsdcAsset
+            ? { resolveUsdcAsset: resolvedCashOutDeps.resolveUsdcAsset }
             : {}),
-        ...(cashOutDeps.fetchImpl ? { fetchImpl: cashOutDeps.fetchImpl } : {}),
+        ...(resolvedCashOutDeps.fetchImpl ? { fetchImpl: resolvedCashOutDeps.fetchImpl } : {}),
       });
-      return c.json(await getCashOut(db, wallet, id, { ...cashOutDeps, now: () => now * 1000 }));
+      return c.json(await getCashOut(db, wallet, id, { ...resolvedCashOutDeps, now: () => now * 1000 }));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -2864,6 +3625,11 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       await declineHold(db, bookingId, c.get("walletAddress"));
+      // The change is already complete: a failing mail transport must not
+      // turn it into an error.
+      await notifyBooking(db, emailTransport, "booking-cancelled", bookingId).catch((error: unknown) => {
+        console.error("[app] booking notification email failed", error instanceof Error ? error.message : String(error));
+      });
       return c.json({ ok: true });
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -3024,6 +3790,24 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         400,
       );
     }
+    // Issue #245: a split names both sides, as integer strings in smallest
+    // units. The service checks that they add up to the deposit.
+    let split: { clientAmount: string; providerAmount: string } | undefined;
+    if (outcome === "split") {
+      const fields: Record<string, string> = {};
+      const clientAmount = typeof body?.clientAmount === "string" ? body.clientAmount.trim() : "";
+      const providerAmount = typeof body?.providerAmount === "string" ? body.providerAmount.trim() : "";
+      if (!/^\d+$/.test(clientAmount)) {
+        fields.clientAmount = "clientAmount must be a non-negative integer string in smallest units.";
+      }
+      if (!/^\d+$/.test(providerAmount)) {
+        fields.providerAmount = "providerAmount must be a non-negative integer string in smallest units.";
+      }
+      if (Object.keys(fields).length > 0) {
+        return c.json({ code: "invalid_request", message: "The split amounts are invalid.", fields }, 400);
+      }
+      split = { clientAmount, providerAmount };
+    }
     const reason = typeof body?.reason === "string" ? body.reason : undefined;
     const existing = await getBookingById(db, bookingId);
     if (!existing) {
@@ -3032,12 +3816,19 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       const blocked = await rejectIfCircuitOpen(c);
       if (blocked) return blocked;
-      const result = await resolveBookingDispute(db, bookingId, outcome as DisputeOutcome, escrowAdapter, {
-        adminWallet: c.get("walletAddress"),
-        reason,
-      });
+      const result = await resolveBookingDispute(
+        db,
+        bookingId,
+        outcome as DisputeOutcome,
+        escrowAdapter,
+        { adminWallet: c.get("walletAddress"), reason },
+        split,
+      );
       return c.json(result);
     } catch (error) {
+      if (error instanceof InvalidSplitResolutionError) {
+        return c.json({ code: "invalid_request", message: error.message, fields: error.fields }, 400);
+      }
       if (error instanceof BookingActionPendingError) {
         return c.json({ code: "ACTION_PENDING", message: error.message }, 409);
       }
@@ -3058,8 +3849,60 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * view this, whether or not it is also the dispute resolver -- only
    * `/admin/bookings/:id/resolve` itself needs that stricter check. */
   app.get("/admin/disputes", requirePactlyAuth, requireAdmin, async (c) => {
-    const disputes = await listOpenDisputes(db);
-    return c.json({ disputes });
+    const [disputes, pending] = await Promise.all([listOpenDisputes(db), listPendingDisputes(db)]);
+    return c.json({ disputes, pending });
+  });
+
+  /** Issue #248: the open reconciler anomalies, with filters. Any admin may
+   * read them; an acknowledgement is recorded in `admin_decision_audit`. */
+  app.get("/admin/escrow-anomalies", requirePactlyAuth, requireAdmin, async (c) => {
+    const stateParam = c.req.query("state");
+    const state = stateParam === "all" || stateParam === "resolved" ? stateParam : "open";
+    const kind = c.req.query("kind") || undefined;
+    const bookingId = c.req.query("bookingId") || undefined;
+    const anomalies = await listEscrowAnomalies(db, { state, ...(kind ? { kind } : {}), ...(bookingId ? { bookingId } : {}) });
+    return c.json({ anomalies });
+  });
+
+  app.post("/admin/escrow-anomalies/:id/acknowledge", requirePactlyAuth, requireAdmin, async (c) => {
+    const id = c.req.param("id") ?? "";
+    const anomaly = await getEscrowAnomaly(db, id);
+    if (!anomaly) {
+      return c.json({ code: "ANOMALY_NOT_FOUND", message: "No anomaly was found with that id." }, 404);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const note = typeof body?.note === "string" ? body.note.trim() : "";
+    const adminWallet = c.get("walletAddress");
+    await acknowledgeEscrowAnomaly(db, id, adminWallet, note.length > 0 ? note : null, Date.now());
+    insertAdminDecisionAuditSync(db, {
+      adminWallet,
+      action: "acknowledge-anomaly",
+      targetId: id,
+      reason: note.length > 0 ? note : null,
+      decidedAt: Date.now(),
+    });
+    return c.json({ acknowledged: true });
+  });
+
+  /** Issue #246: conflicted bookings, with the booking that holds the same
+   * slot beside them, so an admin can start a refund through the existing
+   * dispute path. */
+  app.get("/admin/bookings/conflicts", requirePactlyAuth, requireAdmin, async (c) => {
+    const conflicts = await listConflictedBookings(db);
+    const now = Math.floor(Date.now() / 1000);
+    return c.json({
+      conflicts: conflicts.map((booking) => ({
+        bookingId: booking.id,
+        slotId: booking.slotId,
+        contractId: booking.escrowContractId,
+        depositAmount: booking.depositAmount,
+        escrowState: booking.escrowState,
+        conflictedAt: booking.conflictedAt,
+        otherBookingIds: booking.slotId
+          ? listActiveBookingsForSlot(db, booking.slotId, booking.id, now).map((other) => other.id)
+          : [],
+      })),
+    });
   });
 
   // ---------------------------------------------------------------------
@@ -3074,6 +3917,105 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   app.get("/admin/audit", requirePactlyAuth, requireAdmin, async (c) => {
     const rows = await listAdminDecisionAudit(db);
     return c.json({ audit: rows });
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #280: admin operations -- stuck bookings and failed submissions.
+  // No action below moves funds or builds a transaction for a user.
+  // ---------------------------------------------------------------------
+  app.get("/admin/operations", requirePactlyAuth, requireAdmin, async (c) => {
+    const causeRaw = c.req.query("cause");
+    if (causeRaw && !(OPERATIONS_CAUSES as readonly string[]).includes(causeRaw)) {
+      return c.json({ code: "INVALID_CAUSE", message: `cause must be one of ${OPERATIONS_CAUSES.join(", ")}.` }, 400);
+    }
+    const pageRaw = Number(c.req.query("page") ?? "1");
+    const limitRaw = Number(c.req.query("limit") ?? "25");
+    const view = await buildAdminOperations(db, {
+      cause: causeRaw as (typeof OPERATIONS_CAUSES)[number] | undefined,
+      shop: c.req.query("shop"),
+      page: Number.isFinite(pageRaw) && pageRaw > 0 ? pageRaw : 1,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 25,
+    });
+    return c.json(view);
+  });
+
+  app.post("/admin/operations/bookings/:id/reconcile", requirePactlyAuth, requireAdmin, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      const result = await adminReconcileBooking(db, bookingId, c.get("walletAddress"), {
+        listEscrows: reconcilerListEscrows,
+        platformAddress: reconcilerPlatformAddress,
+        reason: typeof body?.reason === "string" ? body.reason : undefined,
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof Error && error.message === "BOOKING_NOT_FOUND") {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: "No booking was found with that id." }, 404);
+      }
+      if (error instanceof Error && error.message === "RECONCILE_UNAVAILABLE") {
+        return c.json({ code: "RECONCILE_UNAVAILABLE", message: "Reconciliation is not available right now." }, 503);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/admin/operations/bookings/:id/recheck-submission", requirePactlyAuth, requireAdmin, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      const result = await adminRecheckSubmission(db, bookingId, c.get("walletAddress"), {
+        listEscrows: reconcilerListEscrows,
+        platformAddress: reconcilerPlatformAddress,
+        reason: typeof body?.reason === "string" ? body.reason : undefined,
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof Error && error.message === "BOOKING_NOT_FOUND") {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: "No booking was found with that id." }, 404);
+      }
+      if (error instanceof Error && error.message === "RECONCILE_UNAVAILABLE") {
+        return c.json({ code: "RECONCILE_UNAVAILABLE", message: "Reconciliation is not available right now." }, 503);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/admin/operations/bookings/:id/release-hold", requirePactlyAuth, requireAdmin, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      const released = await adminReleaseHold(db, bookingId, c.get("walletAddress"), {
+        reason: typeof body?.reason === "string" ? body.reason : undefined,
+      });
+      if (!released) {
+        return c.json({ code: "BOOKING_STATE", message: "This booking already has an escrow state and its hold cannot be released." }, 409);
+      }
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof Error && error.message === "BOOKING_NOT_FOUND") {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: "No booking was found with that id." }, 404);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/admin/operations/anomalies/:id/acknowledge", requirePactlyAuth, requireAdmin, async (c) => {
+    const anomalyId = c.req.param("id");
+    if (!anomalyId) return c.json({ code: "invalid_request", message: "anomaly id is required." }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    const note = typeof body?.note === "string" ? body.note.trim() : typeof body?.reason === "string" ? body.reason.trim() : "";
+    if (note.length === 0) {
+      return c.json({ code: "invalid_request", message: "note is required." }, 400);
+    }
+    const anomaly = await adminAcknowledgeAnomaly(db, anomalyId, c.get("walletAddress"), note);
+    if (!anomaly) {
+      return c.json({ code: "ANOMALY_NOT_FOUND", message: "No open anomaly was found with that id." }, 404);
+    }
+    return c.json({ anomaly });
   });
 
   /** Issue #249: one-off duplicate balance payment audit for pre-existing
@@ -4082,6 +5024,124 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       throw error;
     }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #364: verified email addresses, unsubscribe links and the
+  // bounce/complaint webhook.
+  // ---------------------------------------------------------------------
+  app.post("/me/email/verification", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const email = typeof body?.email === "string" ? body.email : "";
+    const locale = typeof body?.locale === "string" ? body.locale : undefined;
+    try {
+      const result = await requestEmailVerification(db, emailTransport, {
+        walletAddress: c.get("walletAddress"),
+        email,
+        locale,
+      });
+      return c.json({ ok: true, expiresAt: result.expiresAt }, 202);
+    } catch (error) {
+      if (error instanceof InvalidEmailAddressError) {
+        return c.json({ code: "INVALID_EMAIL", message: error.message }, 400);
+      }
+      if (error instanceof EmailRateLimitError) {
+        return c.json({ code: "EMAIL_RATE_LIMITED", message: error.message }, 429);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/verify", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    try {
+      const result = await confirmEmailAddress(db, token);
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/verify", async (c) => {
+    try {
+      const result = await confirmEmailAddress(db, c.req.query("token") ?? "");
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/unsubscribe", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    const kind = typeof body?.kind === "string" ? body.kind : c.req.query("kind") ?? undefined;
+    try {
+      const result = await unsubscribeEmail(db, token, kind);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/unsubscribe", async (c) => {
+    try {
+      const result = await unsubscribeEmail(db, c.req.query("token") ?? "", c.req.query("kind") ?? undefined);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  const emailWebhookHandler = async (c: Context<{ Variables: Variables }>) => {
+    // Without a configured secret nobody can prove they are the mail
+    // provider, so every request is refused rather than trusted.
+    if (!config.emailWebhookSecret) {
+      return c.json({ code: "WEBHOOK_NOT_CONFIGURED", message: "The email webhook is not configured." }, 503);
+    }
+    const supplied = Buffer.from(c.req.header("x-pactly-webhook-secret") ?? "");
+    const expected = Buffer.from(config.emailWebhookSecret);
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      return c.json({ code: "UNAUTHORIZED_WEBHOOK", message: "Invalid webhook secret." }, 401);
+    }
+    const payload = await c.req.json().catch(() => undefined);
+    try {
+      const result = await handleEmailWebhook(db, payload);
+      return c.json({ ok: true, affected: result.affected });
+    } catch (error) {
+      if (error instanceof EmailWebhookPayloadError) {
+        return c.json({ code: "INVALID_WEBHOOK", message: error.message }, 400);
+      }
+      throw error;
+    }
+  };
+  app.post("/webhooks/email", emailWebhookHandler);
+  app.post("/webhooks/email/bounce", emailWebhookHandler);
+  app.post("/webhooks/email/complaint", emailWebhookHandler);
+
+  app.get("/me/email/notices", requirePactlyAuth, async (c) => {
+    const notices = await listEmailNotices(db, c.get("walletAddress"));
+    return c.json({ notices });
+  });
+
+  app.post("/me/email/notices/:id/ack", requirePactlyAuth, async (c) => {
+    const id = c.req.param("id");
+    if (!id) return c.json({ code: "invalid_request", message: "notice id is required." }, 400);
+    const ok = await acknowledgeEmailNotice(db, c.get("walletAddress"), id);
+    if (!ok) return c.json({ code: "NOTICE_NOT_FOUND", message: "No such notice." }, 404);
+    return c.json({ ok: true });
   });
 
   return app;

@@ -251,9 +251,10 @@ export interface Config {
   /** Issue #267: whether a real field-encryption key is configured
    * (`FIELD_ENCRYPTION_KEYS` / `FIELD_ENCRYPTION_KEY`). The key material
    * itself is read by `db/fieldCrypto.ts` (the db layer never imports
-   * config); config's job is to refuse startup outside local development
-   * when it is missing, and to refuse a key shared with the custodial
-   * account-key encryption. */
+   * config); config's job is to warn loudly outside local development
+   * when it is missing (encryption then runs disabled), and to refuse a
+   * malformed key or one shared with the custodial account-key
+   * encryption. */
   fieldEncryptionKeyConfigured: boolean;
   /** Issue #266: days after a booking reaches a final state before each
    * personal-data field is cleared by the purge job (`jobs/purge.ts`). */
@@ -268,6 +269,25 @@ export interface Config {
    * challenge, anchor JWT) is kept before the purge removes it. The nonce
    * floor is enforced in the purge itself, whatever this says. */
   purgeSafetyMarginHours: number;
+  /** Outbound HTTP defaults (`http/outbound.ts`): default and maximum per-call
+   * timeouts, the streaming response body cap, and the manual redirect limit. */
+  outboundRequestTimeoutMs: number;
+  outboundMaxRequestTimeoutMs: number;
+  outboundMaxResponseBytes: number;
+  outboundMaxRedirects: number;
+  /** Development-only switches: accept plain `http:` plus loopback hosts, and
+   * accept private/reserved-range hosts. Both are false in production. */
+  outboundAllowInsecureHttp: boolean;
+  outboundAllowPrivateHosts: boolean;
+  /** Issue #279: token required by `/metrics`; empty disables token access. */
+  metricsToken: string;
+  /** Issue #279: comma-separated IP allowlist for `/metrics`. */
+  metricsAllowlist: string[];
+  /** Issue #278: optional signed webhook for notification delivery. */
+  notificationWebhookUrl: string;
+  notificationWebhookSecret: string;
+  notificationMaxAttempts: number;
+  notificationBackoffMs: number;
   /** `native` selects the Pactly contract adapter. Anything else leaves the
    * TTL keeper idle, which is the current Trustless Work deployment. */
   escrowProvider: string;
@@ -305,14 +325,25 @@ export interface Config {
   /** How long a write waits for another connection's lock (ms). */
   sqliteBusyTimeoutMs: number;
   pactlySessionIdleSeconds: number;
+  /** Issue #364: email delivery transport ("log" default, "http" forwards to
+   * EMAIL_WEBHOOK_URL). */
+  emailTransport: string;
+  emailFrom: string;
+  emailPublicBaseUrl: string;
+  emailWebhookUrl: string;
+  emailWebhookSecret: string;
 }
 
-/** Issue #267 startup gate: outside local development (Vercel, or
- * `NODE_ENV=production`) a missing field-encryption key refuses startup,
- * and a key identical to the custodial one is refused everywhere -- the
- * two encryptions must not share key material. Local dev and tests fall
- * back to the derived dev key in `db/fieldCrypto.ts`, the same discipline
- * as `custodialEncryptionKey` above. */
+/** Issue #267 startup check: a malformed field-encryption key, or one
+ * identical to the custodial one, is refused everywhere -- the two
+ * encryptions must not share key material. A missing key outside local
+ * development (Vercel, or `NODE_ENV=production`) does NOT refuse startup
+ * (maintainer decision on PR #344, so existing deployments keep
+ * starting): it logs a loud warning and field encryption runs disabled
+ * (plaintext passthrough, as before #267) until a key is configured.
+ * Local dev and tests fall back to the derived dev key in
+ * `db/fieldCrypto.ts`, the same discipline as `custodialEncryptionKey`
+ * above. */
 function fieldEncryptionKeyConfigured(custodialEncryptionKey: string): boolean {
   const keysRaw = optional("FIELD_ENCRYPTION_KEYS", "");
   const singleRaw = optional("FIELD_ENCRYPTION_KEY", "");
@@ -347,8 +378,10 @@ function fieldEncryptionKeyConfigured(custodialEncryptionKey: string): boolean {
   }
   const configured = materials.length > 0;
   if (!configured && (process.env.VERCEL === "1" || process.env.NODE_ENV === "production")) {
-    throw new ConfigError(
-      "Missing required environment variable FIELD_ENCRYPTION_KEYS (or FIELD_ENCRYPTION_KEY) outside local development",
+    console.warn(
+      "[config] WARNING: FIELD_ENCRYPTION_KEYS (or FIELD_ENCRYPTION_KEY) is not set -- " +
+        "field encryption is DISABLED and personal fields (client email, notes, bank details, " +
+        "anchor tokens) will be stored as plaintext. Set FIELD_ENCRYPTION_KEYS to enable it.",
     );
   }
   return configured;
@@ -410,6 +443,18 @@ function loadConfig(): Config {
       bankDetails: optionalNonNegativeInt("PACTLY_RETENTION_BANK_DETAILS_DAYS", 30),
     },
     purgeSafetyMarginHours: optionalPositiveInt("PACTLY_PURGE_SAFETY_MARGIN_HOURS", 24),
+    outboundRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_TIMEOUT_MS", 10_000),
+    outboundMaxRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_MAX_TIMEOUT_MS", 60_000),
+    outboundMaxResponseBytes: optionalPositiveInt("PACTLY_OUTBOUND_MAX_RESPONSE_BYTES", 2_000_000),
+    outboundMaxRedirects: optionalPositiveInt("PACTLY_OUTBOUND_MAX_REDIRECTS", 5),
+    outboundAllowInsecureHttp: optionalBoolean("PACTLY_OUTBOUND_ALLOW_INSECURE_HTTP", false),
+    outboundAllowPrivateHosts: optionalBoolean("PACTLY_OUTBOUND_ALLOW_PRIVATE_HOSTS", false),
+    metricsToken: optional("PACTLY_METRICS_TOKEN", ""),
+    metricsAllowlist: optionalList("PACTLY_METRICS_ALLOWLIST", ""),
+    notificationWebhookUrl: optional("PACTLY_NOTIFICATION_WEBHOOK_URL", ""),
+    notificationWebhookSecret: optional("PACTLY_NOTIFICATION_WEBHOOK_SECRET", ""),
+    notificationMaxAttempts: optionalPositiveInt("PACTLY_NOTIFICATION_MAX_ATTEMPTS", 5),
+    notificationBackoffMs: optionalPositiveInt("PACTLY_NOTIFICATION_BACKOFF_MS", 60_000),
     escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
     escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
     ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
@@ -427,6 +472,11 @@ function loadConfig(): Config {
     integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
     sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
     pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
+    emailTransport: optional("EMAIL_TRANSPORT", "log"),
+    emailFrom: optional("EMAIL_FROM", "notifications@pactly.test"),
+    emailPublicBaseUrl: optional("EMAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+    emailWebhookUrl: optional("EMAIL_WEBHOOK_URL", ""),
+    emailWebhookSecret: optional("EMAIL_WEBHOOK_SECRET", ""),
   };
 }
 

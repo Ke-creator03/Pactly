@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@stellar/stellar-sdk";
 
-import { createApp } from "../src/app.js";
+import { createTestApp } from "./appHelper.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { RateLimitStore } from "../src/http/rateLimit.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile, sessionJwt } from "./helpers.js";
@@ -27,7 +27,7 @@ test("join, list and leave a waitlist through the routes", async () => {
     const providerWallet = Keypair.random().publicKey();
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
     const client = Keypair.random().publicKey();
-    const app = createApp(result.db);
+    const app = createTestApp(result.db);
     const date = tomorrow();
 
     const joined = await app.request(`/providers/${providerProfileId}/waitlist`, {
@@ -91,7 +91,7 @@ test("join refuses unknown provider, bad date, open slots, and unauthenticated c
   try {
     const providerProfileId = await seedProviderProfile(result, { isApproved: true });
     const client = Keypair.random().publicKey();
-    const app = createApp(result.db);
+    const app = createTestApp(result.db);
     const date = tomorrow();
 
     const unauthenticated = await app.request(`/providers/${providerProfileId}/waitlist`, {
@@ -135,7 +135,7 @@ test("waitlist routes are covered by the booking rate limit", async () => {
   try {
     const providerProfileId = await seedProviderProfile(result, { isApproved: true });
     const client = Keypair.random().publicKey();
-    const app = createApp(result.db, {
+    const app = createTestApp(result.db, {
       rateLimit: {
         booking: { max: 2, windowSeconds: 60 },
         store: new RateLimitStore(),

@@ -29,7 +29,13 @@ import { migration as conflictWarningPairsMigration } from "./0003_conflict_warn
 import { migration as reviewRepliesMigration } from "./0004_review_replies_and_reports.js";
 import { migration as staffMembersMigration, STAFF_INDEXES, ensureStaffIndexes } from "./0005_staff_members.js";
 import { migration as swapPathMigration } from "./0006_swap_path.js";
-import { migration as waitlistPurgeFieldEncryptionMigration } from "./0007_waitlist_purge_field_encryption.js";
+import { migration as streamNotificationsOperationsMigration } from "./0007_stream_notifications_operations.js";
+import { migration as emailAndProviderSearchMigration, EMAIL_INDEXES, ensureEmailIndexes } from "./0008_email_and_provider_search.js";
+import { migration as shopEmbedOriginsMigration } from "./0009_shop_embed_origins.js";
+import { migration as cacheEntriesMigration } from "./0010_cache_entries.js";
+import { migration as splitResolutionMigration, ANOMALY_INDEXES, ensureAnomalyIndexes } from "./0011_split_resolution_dispute_confirmation_anomalies.js";
+import { migration as bookingSeriesMigration } from "./0012_booking_series.js";
+import { migration as waitlistPurgeFieldEncryptionMigration } from "./0013_waitlist_purge_field_encryption.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -55,6 +61,12 @@ export const MIGRATIONS: readonly Migration[] = [
   reviewRepliesMigration,
   staffMembersMigration,
   swapPathMigration,
+  streamNotificationsOperationsMigration,
+  emailAndProviderSearchMigration,
+  shopEmbedOriginsMigration,
+  cacheEntriesMigration,
+  splitResolutionMigration,
+  bookingSeriesMigration,
   waitlistPurgeFieldEncryptionMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -77,7 +89,7 @@ export { selfHealBaseline } from "./baseline.js";
 export { hasColumn, ensureIndexes } from "./baseline.js";
 
 /** Every index a fully migrated database carries. */
-export const INDEXES = [...BASELINE_INDEXES, ...STAFF_INDEXES];
+export const INDEXES = [...BASELINE_INDEXES, ...STAFF_INDEXES, ...EMAIL_INDEXES, ...ANOMALY_INDEXES];
 
 function ensureVersionTable(sqlite: Database): void {
   sqlite.exec(`CREATE TABLE IF NOT EXISTS ${SCHEMA_VERSION_TABLE} (version INTEGER NOT NULL)`);
@@ -156,6 +168,8 @@ export function runMigrations(sqlite: Database): void {
   }
   selfHealBaseline(sqlite);
   ensureStaffIndexes(sqlite);
+  ensureEmailIndexes(sqlite);
+  ensureAnomalyIndexes(sqlite);
 }
 
 export { getVersion, setVersion, runMigration, ensureVersionTable };

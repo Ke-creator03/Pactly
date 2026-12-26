@@ -358,7 +358,33 @@ The client's response is held back until the upload succeeds. A short lease (`pa
 | A booking carries two independent states: `escrow_state` (chain) and `balance_state` (backend) | The deposit and the balance never overwrite each other |
 | The backend only ever builds unsigned XDR; it never holds a signing key for a client or provider | A compromised backend cannot move a client's or provider's funds |
 
-The long-form AD log is [`ARCHITECTURE-SPINE.md`](_bmad-output/planning-artifacts/architecture/architecture-Pactly-2026-09-16/ARCHITECTURE-SPINE.md). Escrow-runtime pages there predate the Trustless Work pivot; the diagram and tables above are the runtime.
+The long-form AD log is [`ARCHITECTURE-SPINE.md`](docs/bmad-output/planning-artifacts/architecture/architecture-Pactly-2026-09-16/ARCHITECTURE-SPINE.md). Escrow-runtime pages there predate the Trustless Work pivot; the diagram and tables above are the runtime.
+
+### Frontend tests: components, flows and the DOM harness
+
+`npm run -w frontend test` runs the unit tests, the i18n catalogue tests and the DOM component/flow tests. The DOM tests run with Node's test runner plus `jsdom` and React Testing Library; no browser is required. `npm test` at the repo root calls the same frontend tests after the contract tests.
+
+- `frontend/test/harness/register-dom.ts` installs `window`, `document`, `sessionStorage`, `navigator` and the other browser globals. It is preloaded by the test script (`--import ./test/harness/register-dom.ts`).
+- `frontend/test/harness/fakeApi.ts` replaces `fetch` at the network boundary. Register a route with `api.on("GET", "/bookings/:id", () => ({ body: fixture }))`; it records every request for assertions. Routes can return a status, headers (including `Retry-After`), a delay or a network error.
+- `frontend/test/harness/fixtures.ts` builds typed fixtures from `src/api/types.ts` (`makeProviderProfile`, `makeBookingView`, `makeAdminDispute`, ...).
+- `frontend/test/harness/fakeWallet.ts` swaps the passkey kit for a fake that can succeed, be cancelled or fail on each call (`createFakeWallet({ signXdr: "cancel" })`). The production seam is `setWalletAdapterForTests` in `src/wallet/index.ts`.
+- `frontend/test/harness/render.tsx` renders a page with the router, query client, language and announcer already wrapped (`renderWithProviders(<BookingPage />, { route, path, session, locale })`). Call `cleanupTestClients()` in `afterEach` so query timers do not keep the process alive.
+- `frontend/test/harness/timers.ts` provides controlled timers (`enableFakeTimers`, `advanceTimers`, `disableFakeTimers`) for countdown tests.
+- `frontend/test/harness/a11y.ts` contains the small accessibility audit used by the page tests (`auditAccessibility(container)`, `formatViolations`).
+
+A flow test looks like this:
+
+```tsx
+const api = setupApi() // api.on(...) routes
+const wallet = createFakeWallet({ signXdr: "ok" })
+renderWithProviders(<BookingPage />, { route: `/book/p1?slot=${FUTURE_SLOT}`, path: "/book/:providerId", session: TEST_SESSION })
+await screen.findByText(/Step 1 · Slot held/)
+fireEvent.click(await screen.findByRole("button", { name: "Get bank details" }))
+// assert the requests, focus and the text in the announcer's polite/assertive region
+assert.equal(document.querySelector('[data-announcer="polite"]')?.textContent, "Slot held. Next step, pay the deposit by bank transfer.")
+```
+
+The existing DOM suites are `frontend/test/dom/components.test.tsx` (lock button, state labels, deposit pill, countdown, language switch), `frontend/test/dom/flows.test.tsx` (hold and lock, cancelled passkey, expired hold, open and withdraw a dispute, provider release, admin resolve) and `frontend/test/dom/pages-a11y.test.tsx` (accessibility audit for the booking, my-bookings, panel bookings, apply and admin resolutions pages, plus the filter sheet focus trap). Request-layer behaviour (timeouts, aborts, failure classes, retries, `Retry-After`, idempotency keys, duplicate POST collapsing, the offline GET queue) is covered in `frontend/test/api-client.test.ts`. The bilingual catalogue tests are in `frontend/src/i18n/i18n.test.ts`, and `frontend/src/i18n/bare-literals.test.ts` guards the migrated components against new hard-coded copy.
 
 ### The pre-pivot Soroban contract
 
@@ -375,7 +401,7 @@ scripts/            # testnet account/trustline funding (npm run setup:testnet)
 
 ## What's built
 
-Built against [`sprint-status.yaml`](_bmad-output/implementation-artifacts/sprint-status.yaml) and each story's own spec frontmatter — a row is "Built" only when both agree and the actual code (routes, services, frontend screens) backs them up.
+Built against [`sprint-status.yaml`](docs/bmad-output/implementation-artifacts/sprint-status.yaml) and each story's own spec frontmatter — a row is "Built" only when both agree and the actual code (routes, services, frontend screens) backs them up.
 
 | Capability | Status | Notes |
 |---|---|---|
@@ -446,8 +472,11 @@ from the custodial account-key encryption. Configure it with
 `FIELD_ENCRYPTION_KEYS="1:<material>,2:<material>"` (or the single-key
 `FIELD_ENCRYPTION_KEY`; material is 64 hex characters, base64 for 32
 bytes, or a passphrase of at least 32 characters). Outside local
-development (Vercel or `NODE_ENV=production`) the backend refuses to start
-without it; local dev and tests derive a dev-only key instead. Client
+development (Vercel or `NODE_ENV=production`) a missing key logs a loud
+startup warning and field encryption runs disabled (plaintext
+passthrough, as before) so existing deployments keep starting; a
+malformed key is still refused. Local dev and tests derive a dev-only
+key instead. Client
 emails also carry a keyed-hash column so equality lookup never compares
 plain text.
 
@@ -489,8 +518,16 @@ npm test                       # contract tests, then any workspace tests
 npm run -w backend typecheck   # backend type-check only
 npm run contracts:test         # cargo test in contracts/escrow (the pre-pivot contract)
 npm run contracts:build        # release wasm build of the pre-pivot contract
+npm run contracts:fmt          # cargo fmt --check for contracts/escrow
+npm run contracts:clippy       # cargo clippy --all-targets -- -D warnings for contracts/escrow
+npm run contracts:gate         # build release wasm twice, check digest + size budget, write build report
+npm run contracts:quality      # fmt, clippy and the wasm gate in order
 npm run --silent setup:testnet # fund demo accounts/trustlines -- see scripts/README.md
 ```
+
+See [`contracts/escrow/README.md`](contracts/escrow/README.md) for the exact
+contract check commands, the wasm size budget, and how to regenerate the golden
+encoding fixtures.
 
 ## Stack
 
@@ -505,7 +542,7 @@ npm run --silent setup:testnet # fund demo accounts/trustlines -- see scripts/RE
 
 ## Hackathon requirements
 
-Pactly is submitted to the **Genesis Track**. Mapped against the organizers' own bar (full text: [`pro-hackathon-2026-handbook.md`](_bmad-output/planning-artifacts/pro-hackathon-2026-handbook.md)):
+Pactly is submitted to the **Genesis Track**. Mapped against the organizers' own bar (full text: [`pro-hackathon-2026-handbook.md`](docs/bmad-output/planning-artifacts/pro-hackathon-2026-handbook.md)):
 
 | Requirement | Where it's satisfied |
 |---|---|
@@ -522,12 +559,12 @@ Pactly is submitted to the **Genesis Track**. Mapped against the organizers' own
 
 | Document | Contents |
 |---|---|
-| [`prd.md`](_bmad-output/planning-artifacts/prd.md) | Product requirements (v1.2), epics and stories |
-| [`ARCHITECTURE-SPINE.md`](_bmad-output/planning-artifacts/architecture/architecture-Pactly-2026-09-16/ARCHITECTURE-SPINE.md) | Architecture decisions (AD-1…AD-14), consistency conventions |
-| [`DESIGN.md`](_bmad-output/planning-artifacts/ux-designs/ux-Pactly-2026-09-15/DESIGN.md) | Visual system spec — the "Editorial Warmth" direction the app ships with (warm paper, Newsreader + Instrument Sans, Pactly blue and escrow black as the trust colours, Phosphor icons; see the screenshot at the top of this README) |
-| [`EXPERIENCE.md`](_bmad-output/planning-artifacts/ux-designs/ux-Pactly-2026-09-15/EXPERIENCE.md) | Information architecture, states, copy rules, flows |
-| [`sprint-status.yaml`](_bmad-output/implementation-artifacts/sprint-status.yaml) | Per-story tracking status |
-| [`deferred-work.md`](_bmad-output/implementation-artifacts/deferred-work.md) | Parked follow-ups (includes XOXNO yield on locked deposits) |
+| [`prd.md`](docs/bmad-output/planning-artifacts/prd.md) | Product requirements (v1.2), epics and stories |
+| [`ARCHITECTURE-SPINE.md`](docs/bmad-output/planning-artifacts/architecture/architecture-Pactly-2026-09-16/ARCHITECTURE-SPINE.md) | Architecture decisions (AD-1…AD-14), consistency conventions |
+| [`DESIGN.md`](docs/bmad-output/planning-artifacts/ux-designs/ux-Pactly-2026-09-15/DESIGN.md) | Visual system spec — the "Editorial Warmth" direction the app ships with (warm paper, Newsreader + Instrument Sans, Pactly blue and escrow black as the trust colours, Phosphor icons; see the screenshot at the top of this README) |
+| [`EXPERIENCE.md`](docs/bmad-output/planning-artifacts/ux-designs/ux-Pactly-2026-09-15/EXPERIENCE.md) | Information architecture, states, copy rules, flows |
+| [`sprint-status.yaml`](docs/bmad-output/implementation-artifacts/sprint-status.yaml) | Per-story tracking status |
+| [`deferred-work.md`](docs/bmad-output/implementation-artifacts/deferred-work.md) | Parked follow-ups (includes XOXNO yield on locked deposits) |
 
 ## Skill files used
 
@@ -570,3 +607,11 @@ when deploying a different approved wallet build. The API checks the Wasm
 and live signer against the configured network. Use the Node backend with
 persistent SQLite so every instance sees challenges consumed by other
 requests. The Vercel snapshot adapter returns 503 for these two routes.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Booking lifecycle](docs/booking-lifecycle.md)
+- [Money and amounts](docs/money.md)
+- [Escrow contract boundary](docs/contract.md)
+- [Project summary](docs/PROJECT-SUMMARY.md)

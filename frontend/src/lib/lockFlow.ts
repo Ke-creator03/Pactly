@@ -273,7 +273,7 @@ export interface LockFlowTransition {
 
 export const RECONCILE_SLOW_AFTER_MS = 3 * 60 * 1000;
 export const SHOP_CLOSED_MESSAGE = "The shop closed this date. No deposit was taken.";
-const CONNECTION_DROPPED = "Connection dropped. Your deposit is untouched.";
+const CONNECTION_DROPPED = "Connection dropped. Try again.";
 
 export function formatHoldCountdown(secondsLeft: number | undefined): string {
   if (secondsLeft === undefined) return "—";

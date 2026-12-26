@@ -8,6 +8,9 @@ import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInAr
 
 import type { Db, DbOrTx } from "./client.js";
 import { FIELD_CONTEXTS, clientEmailHash, fieldCrypto, isEncryptedFieldValue } from "./fieldCrypto.js";
+import { notifyStreamSubscribers, publishStreamEventSync } from "../http/stream.js";
+import { insertStreamEventSync } from "./streamEvents.js";
+import { cancelBookingNotificationsSync } from "../notifications/bookingHooks.js";
 import {
   availabilitySlots,
   bookings,
@@ -22,6 +25,12 @@ import {
  * once here, a booking is excluded from every future reconciliation poll
  * (AC4's "for bookings whose escrow_state is not terminal"). */
 export const TERMINAL_ESCROW_STATES: readonly EscrowState[] = ["released", "refunded"];
+
+/** Issue #246: how long a slot stays reserved after its holder submitted a
+ * deploy or fund transaction, even once the hold clock has passed. A late
+ * funding inside this window cannot be double-sold; after it, the usual
+ * conflict marking applies. */
+export const HOLD_DEPLOY_GRACE_SECONDS = 10 * 60;
 
 /** {@link TERMINAL_ESCROW_STATES} as an inline SQL list -- `('released',
  * 'refunded')` -- for a predicate that must match a partial index's `WHERE`
@@ -50,6 +59,8 @@ export interface NewBooking {
   /** Issue #359: the staff member the slot belongs to; null/absent for the
    * shop's default calendar. */
   staffId?: string | null;
+  /** Issue #347: links an occurrence to its booking series. */
+  seriesId?: string;
   createdAt: number;
 }
 
@@ -110,6 +121,7 @@ export async function insertBooking(db: Db, values: NewBooking): Promise<void> {
     slotId: values.slotId,
     holdExpiresAt: values.holdExpiresAt,
     intakeAnswers: values.intakeAnswers ?? "[]",
+    seriesId: values.seriesId ?? null,
     createdAt: values.createdAt,
   });
 }
@@ -151,6 +163,14 @@ export async function insertBookingHoldIfSlotFree(
         AND (
           (existing.escrow_state IS NOT NULL AND existing.escrow_state != 'refunded')
           OR (existing.escrow_state IS NULL AND existing.hold_expires_at >= ${now})
+          -- Issue #246: a hold whose deploy was submitted near the end of its
+          -- window still reserves the slot for a bounded grace period, so an
+          -- escrow that funds late cannot collide with a fresh hold.
+          OR (
+            existing.escrow_state IS NULL
+            AND existing.deploy_submitted_at IS NOT NULL
+            AND existing.deploy_submitted_at >= ${now - HOLD_DEPLOY_GRACE_SECONDS}
+          )
         )
     )
     AND NOT EXISTS (
@@ -276,10 +296,18 @@ export async function listOpenHoldsForClient(
 
 export async function countPendingHoldsForWallet(db: Db, clientWalletAddress: string, now: number): Promise<number> {
   const rows = await db
-    .select({ id: bookings.id })
+    .select({ id: bookings.id, seriesId: bookings.seriesId })
     .from(bookings)
     .where(and(eq(bookings.clientWalletAddress, clientWalletAddress), isNull(bookings.escrowState), gte(bookings.holdExpiresAt, now)));
-  return rows.length;
+  // Issue #347: every occurrence of one series counts as that series's one
+  // hold, while a normal booking row still counts one each.
+  let singleHolds = 0;
+  const seriesIds = new Set<string>();
+  for (const row of rows) {
+    if (row.seriesId === null) singleHolds += 1;
+    else seriesIds.add(row.seriesId);
+  }
+  return singleHolds + seriesIds.size;
 }
 
 /** One booking touched by a shop closing a whole date -- either a hold
@@ -321,7 +349,7 @@ export async function releaseUnpaidHoldsForProviderDate(
   rangeEnd: number,
   now: number,
 ): Promise<ReleaseHoldsForDateResult> {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const rows = tx
       .select({ booking: bookings, slotStartsAt: availabilitySlots.startsAt })
       .from(bookings)
@@ -377,8 +405,15 @@ export async function releaseUnpaidHoldsForProviderDate(
         .run();
     }
 
+    for (const row of released) {
+      insertStreamEventSync(tx, row.bookingId, "hold_released", { holdState: "released" });
+      cancelBookingNotificationsSync(tx, row.bookingId);
+    }
+
     return { released, needsResolution };
   });
+  for (const row of result.released) notifyStreamSubscribers(row.bookingId);
+  return result;
 }
 
 /**
@@ -618,6 +653,7 @@ export async function updateBalanceState(db: Db, id: string, balanceState: Balan
   if (result.changes === 0) {
     throw new TypeError(`No booking exists with id "${id}"`);
   }
+  publishStreamEventSync(db, id, "balance_state", { balanceState });
 }
 
 /** Issue #6: how long a first-deploy claim is honored before a later lock
@@ -926,6 +962,63 @@ export async function setPendingDispute(db: Db, id: string, pending: PendingDisp
   setPendingDisputeSync(db, id, pending);
 }
 
+/** Issue #247: drops a pending dispute that the chain never confirmed (the
+ * transaction failed or expired), freeing the booking for another action.
+ * Only a booking still `locked` qualifies -- a chain-confirmed dispute is
+ * never cleared through this path. */
+export function clearPendingDisputeSync(db: DbOrTx, id: string): boolean {
+  const result = db
+    .update(bookings)
+    .set({
+      escrowDisputeTxHash: null,
+      escrowDisputeSubmittedAt: null,
+      pendingDisputeReason: null,
+      pendingDisputeOpenerWallet: null,
+      pendingDisputeOpenerRole: null,
+      pendingDisputeNote: null,
+      pendingDisputeEvidenceHash: null,
+    })
+    .where(and(eq(bookings.id, id), isNotNull(bookings.pendingDisputeReason), eq(bookings.escrowState, "locked")))
+    .run();
+  return result.changes > 0;
+}
+
+/** Issue #247: the chain confirmed the dispute, so it is no longer pending.
+ * Clears only the pending record (the opening row now carries it); the
+ * dispute's transaction hash and submit time stay on the booking, so neither
+ * the stale-pending sweep nor a withdrawal can treat it as unconfirmed. */
+export function clearConfirmedDisputePendingSync(db: DbOrTx, id: string): void {
+  db
+    .update(bookings)
+    .set({
+      pendingDisputeReason: null,
+      pendingDisputeOpenerWallet: null,
+      pendingDisputeOpenerRole: null,
+      pendingDisputeNote: null,
+      pendingDisputeEvidenceHash: null,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #247: every booking whose dispute was submitted but never confirmed
+ * on chain. `submittedBefore` bounds the scan to the ones old enough to be
+ * considered failed or expired. */
+export function listStalePendingDisputesSync(db: Db, submittedBefore: number): BookingRow[] {
+  return db
+    .select()
+    .from(bookings)
+    .where(
+      and(
+        isNotNull(bookings.pendingDisputeReason),
+        isNotNull(bookings.escrowDisputeSubmittedAt),
+        lt(bookings.escrowDisputeSubmittedAt, submittedBefore),
+        eq(bookings.escrowState, "locked"),
+      ),
+    )
+    .all();
+}
+
 /**
  * Story 3.6 (review round): records that a signed transaction for `action`
  * was actually relayed -- mirrors `recordDeploySubmission`'s role for the
@@ -1109,6 +1202,9 @@ export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: stri
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_platform" });
+  }
   return result.changes > 0;
 }
 
@@ -1142,6 +1238,9 @@ export function markBalancePaidCashIfUnpaidSync(db: DbOrTx, id: string): boolean
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_cash" });
+  }
   return result.changes > 0;
 }
 
@@ -1173,6 +1272,12 @@ export function listPotentialDoubleSales(db: Db, now: number, limit = 100): Pote
       AND b.slot_id IS NOT NULL
       AND b.hold_expires_at IS NOT NULL
       AND b.hold_expires_at < ${now}
+      -- Issue #246: a deploy submitted inside the grace window still reserves
+      -- the slot; only a hold whose grace has also passed is a risk.
+      AND (
+        b.deploy_submitted_at IS NULL
+        OR b.deploy_submitted_at < ${now - HOLD_DEPLOY_GRACE_SECONDS}
+      )
       AND EXISTS (
         SELECT 1 FROM bookings other
         WHERE other.slot_id = b.slot_id
@@ -1216,6 +1321,48 @@ export interface ConflictingBookingPair {
   slotId: string;
   bookingIdA: string;
   bookingIdB: string;
+}
+
+/** Issue #246: the other bookings that currently hold `slotId`, using the
+ * same "active" definition as {@link insertBookingHoldIfSlotFree}. The
+ * reconciler calls this before marking a just-funded booking conflicted. */
+export function listActiveBookingsForSlot(
+  db: DbOrTx,
+  slotId: string,
+  excludingBookingId: string,
+  now: number,
+): BookingRow[] {
+  return db
+    .select()
+    .from(bookings)
+    .where(
+      and(
+        eq(bookings.slotId, slotId),
+        ne(bookings.id, excludingBookingId),
+        or(
+          and(isNotNull(bookings.escrowState), ne(bookings.escrowState, "refunded")),
+          and(isNull(bookings.escrowState), gte(bookings.holdExpiresAt, now)),
+        ),
+      ),
+    )
+    .all();
+}
+
+/** Issue #246: marks a booking conflicted, once. The same write that records
+ * the chain's funding goes through this, so a conflict is never a log line
+ * alone. */
+export function markBookingConflictedSync(db: DbOrTx, bookingId: string, now: number): boolean {
+  const result = db
+    .update(bookings)
+    .set({ conflictedAt: now })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.conflictedAt)))
+    .run();
+  return result.changes > 0;
+}
+
+/** Issue #246: every conflicted booking, for the admin queue. */
+export async function listConflictedBookings(db: Db): Promise<BookingRow[]> {
+  return db.select().from(bookings).where(isNotNull(bookings.conflictedAt));
 }
 
 export function listConflictingSlotBookings(db: Db, now: number, limit = 100): ConflictingBookingPair[] {
@@ -1517,6 +1664,9 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
         ),
       ),
     );
+  if (result.changes > 0) {
+    publishStreamEventSync(db, bookingId, "anchor_status", { anchorStatus: snapshot.status });
+  }
   return result.changes > 0;
 }
 
@@ -1568,6 +1718,10 @@ export function declineBookingHoldSync(db: DbOrTx, bookingId: string, now: numbe
       ),
     )
     .run();
+  if (result.changes > 0) {
+    cancelBookingNotificationsSync(db, bookingId);
+    publishStreamEventSync(db, bookingId, "hold_released", { holdState: "declined" });
+  }
   return result.changes > 0;
 }
 

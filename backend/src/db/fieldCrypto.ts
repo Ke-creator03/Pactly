@@ -23,12 +23,14 @@
  * writes use (default: the highest configured). Material that is 64 hex
  * characters or base64 for exactly 32 bytes is used as the raw key;
  * anything else is run through sha256, the same derivation the custodial
- * key uses. `../config.ts` refuses to start outside local development
- * when no key is configured; the fallback below (derived from the auth
- * signing secret under its own prefix, or a fixed local-only string when
- * even that is absent, as in db-layer tests that load no config) exists
- * only so local dev and tests keep working, mirroring the custodial key's
- * own local-dev derivation.
+ * key uses. When no key is configured outside local development,
+ * `../config.ts` logs a loud startup warning and this module runs
+ * disabled (plaintext passthrough, as before #267) so existing
+ * deployments keep starting; a malformed key is still refused. The
+ * fallback below (derived from the auth signing secret under its own
+ * prefix, or a fixed local-only string when even that is absent, as in
+ * db-layer tests that load no config) exists only so local dev and tests
+ * keep working, mirroring the custodial key's own local-dev derivation.
  *
  * This module reads `process.env` lazily instead of importing
  * `../config.ts`: the db layer deliberately never imports config (config
@@ -62,9 +64,10 @@ export class FieldDecryptionError extends Error {
   }
 }
 
-/** No field-encryption key is configured and this does not look like local
- * development. Config refuses startup in this state first; this is the
- * defence-in-depth copy for a write that somehow runs without config. */
+/** No field-encryption key material was supplied to
+ * {@link createFieldCrypto}. The environment-derived instance does not
+ * throw this for a missing key -- it runs disabled instead (see
+ * {@link createDisabledFieldCrypto}). */
 export class FieldEncryptionKeyMissingError extends Error {
   constructor() {
     super("FIELD_ENCRYPTION_KEYS (or FIELD_ENCRYPTION_KEY) must be set outside local development.");
@@ -208,6 +211,37 @@ export function fieldValueKeyVersion(value: string | null): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+/** Field encryption disabled (no key configured outside local
+ * development): plaintext passthrough, exactly as before #267. Plain
+ * values read and write unchanged; a value that does carry the
+ * encryption prefix cannot be decrypted without a key and throws
+ * {@link FieldDecryptionError} rather than yielding ciphertext as if it
+ * were plain text. The equality hash is an unkeyed domain-separated
+ * sha256 under version 0, so email lookup keeps working while disabled
+ * and is distinguishable from a keyed `h1:k<version>:` hash. */
+export function createDisabledFieldCrypto(): FieldCrypto {
+  function decrypt(stored: string, context: string): string {
+    if (isEncryptedFieldValue(stored)) {
+      throw new FieldDecryptionError(context, fieldValueKeyVersion(stored));
+    }
+    return stored;
+  }
+  return {
+    currentVersion: 0,
+    versions: [],
+    encrypt: (plainText) => plainText,
+    decrypt,
+    encryptNullable: (value) => value,
+    decryptNullable: (value, context) => (value === null ? null : decrypt(value, context)),
+    hashForEquality(normalizedValue, context) {
+      const digest = createHash("sha256")
+        .update(`pactly-field-equality-hash-disabled:${context}\n${normalizedValue}`)
+        .digest("hex");
+      return `h1:k0:${digest}`;
+    },
+  };
+}
+
 let cached: FieldCrypto | undefined;
 let override: FieldCrypto | undefined;
 
@@ -233,7 +267,10 @@ export function fieldCrypto(): FieldCrypto {
     return cached;
   }
   if (env.VERCEL === "1" || env.NODE_ENV === "production") {
-    throw new FieldEncryptionKeyMissingError();
+    // No key configured: config already logged the loud startup warning;
+    // run disabled (plaintext passthrough) instead of refusing to start.
+    cached = createDisabledFieldCrypto();
+    return cached;
   }
   const material = env.PACTLY_AUTH_SIGNING_SECRET
     ? `pactly-field-encryption-dev:${env.PACTLY_AUTH_SIGNING_SECRET}`
