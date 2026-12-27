@@ -1631,6 +1631,7 @@ export function declineBookingHoldSync(db: DbOrTx, bookingId: string, now: numbe
         isNull(bookings.declinedAt),
       ),
     )
+    .run();
   if (result.changes > 0) {
     db.run(sql`
       UPDATE bookings
@@ -1639,7 +1640,6 @@ export function declineBookingHoldSync(db: DbOrTx, bookingId: string, now: numbe
         AND anchor_deposit_status = 'completed'
     `);
   }
-    .run();
   if (result.changes > 0) {
     cancelBookingNotificationsSync(db, bookingId);
     publishStreamEventSync(db, bookingId, "hold_released", { holdState: "declined" });

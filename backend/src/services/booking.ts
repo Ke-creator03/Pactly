@@ -3431,6 +3431,10 @@ export interface BookingView {
   /** Story 3.6 (review round): see {@link derivePendingAction}. */
   pendingAction: EscrowActionKind | null;
   holdExpiresAt: number | null;
+  /** A completed anchor transfer survived this hold ending, so its USDC is
+   * available to reuse or return instead of remaining unexplained. */
+  holdTransferCompleted: boolean;
+  unallocatedFundsAvailable: boolean;
   /** Set only when the shop closed this date and released this unpaid hold
    * early (`shop-closed-date`); `null` for a plain expiry or a locked
    * booking. Drives the client's "the shop closed this date, no deposit was

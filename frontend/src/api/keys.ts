@@ -20,6 +20,7 @@ export const queryKeys = {
     provider: (wallet: string | undefined) => ["me", "provider", wallet] as const,
     closedDates: (wallet: string | undefined) => ["me", "provider", "closed-dates", wallet] as const,
     bookings: (wallet: string | undefined) => ["me", "bookings", wallet] as const,
+    account: (wallet: string | undefined) => ["me", "account", wallet] as const,
     events: (wallet: string | undefined) => ["me", "events", wallet] as const,
     providerBookings: (wallet: string | undefined) => ["me", "provider", "bookings", wallet] as const,
     cashOut: (wallet: string | undefined) => ["me", "provider", "cash-out", wallet] as const,

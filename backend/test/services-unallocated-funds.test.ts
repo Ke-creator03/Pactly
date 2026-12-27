@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
 import { holdSlot } from "../src/services/booking.js";
+import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getUnallocatedFunds } from "../src/services/unallocatedFunds.js";
 import { listFundLedger } from "../src/db/fundLedger.js";
 import { setAnchorDeposit } from "../src/db/bookings.js";
@@ -24,6 +25,7 @@ test("lapsed completed-transfer hold contributes to unallocated funds", async ()
   try {
     const provider = await seedProviderProfile(result, { isApproved: true });
     const now = Math.floor(Date.now() / 1000);
+    await replaceFutureSlots(result.db, provider, [now + 3600], now);
     const hold = await holdSlot(result.db, {
       providerProfileId: provider,
       clientWalletAddress: "GUNALLOCATEDCLIENT",
@@ -57,6 +59,7 @@ test("pending holds cannot share one account balance", async () => {
   try {
     const provider = await seedProviderProfile(result, { isApproved: true });
     const now = Math.floor(Date.now() / 1000);
+    await replaceFutureSlots(result.db, provider, [now + 3600, now + 7200], now);
     await holdSlot(result.db, {
       providerProfileId: provider,
       clientWalletAddress: "GSHAREDCLIENT",

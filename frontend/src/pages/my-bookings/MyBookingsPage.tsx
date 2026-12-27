@@ -10,6 +10,7 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { type Session } from "../../wallet";
 import { resumeUrl } from "../../lib/resumeFlow";
+import { formatMoney } from "../../lib/money";
 
 /** `GET /me/bookings` also carries these fields for settled bookings; the
  * shared list type predates them, so widen only this page's local view. */

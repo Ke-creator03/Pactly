@@ -360,6 +360,7 @@ async function startCashOutAfterIdentity(
   nowSeconds: number,
   deps: CashOutDeps,
 ): Promise<StartCashOutResult> {
+  const amountUnits = BigInt(amount);
   const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl });
   const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl });
   if (limits.minAmount) {

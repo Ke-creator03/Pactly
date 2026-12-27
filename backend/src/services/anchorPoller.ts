@@ -22,6 +22,7 @@ import type { Db } from "../db/client.js";
 import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
 import { getProviderProfileById } from "../db/providerProfiles.js";
 import { bookings, type HoldReleaseReason } from "../db/schema.js";
+import { eq } from "drizzle-orm";
 import { getFreshAnchorJwt } from "./auth.js";
 import { insertFundLedgerSync } from "../db/fundLedger.js";
 import { HOLD_DURATION_SECONDS } from "./booking.js";

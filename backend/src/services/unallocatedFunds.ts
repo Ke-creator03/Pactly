@@ -1,7 +1,7 @@
 import type { Db } from "../db/client.js";
 import { listOpenHoldsForClient } from "../db/bookings.js";
 import { sumPendingWithdrawalReservations } from "../db/fundLedger.js";
-import { resolveUsdcAsset, type ResolveUsdcAssetOptions } from "../anchor/usdc.js";
+import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
 import { Horizon } from "@stellar/stellar-sdk";
 import { config } from "../config.js";
 
@@ -16,6 +16,9 @@ export interface UnallocatedFundsView {
 }
 
 export interface UnallocatedFundsDeps extends ResolveUsdcAssetOptions {
+  /** Injectable resolver seam (mirrors `services/booking.ts`); defaults to
+   * the module-level `resolveUsdcAsset`. */
+  resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
   readBalance?: (account: string, assetCode: string, assetIssuer: string) =>
     Promise<{ balance: string; hasTrustline: boolean }>;
   withdrawalMinimum?: string;
@@ -47,17 +50,25 @@ export async function getUnallocatedFunds(
   walletAddress: string,
   deps: UnallocatedFundsDeps = {},
 ): Promise<UnallocatedFundsView> {
-  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
+  const resolveUsdc =
+    deps.resolveUsdcAsset ??
+    ((options?: ResolveUsdcAssetOptions) => resolveUsdcAsset({ fetchImpl: options?.fetchImpl ?? deps.fetchImpl, forceRefresh: options?.forceRefresh, store: options?.store }));
+  const usdc = await resolveUsdc();
   const read = deps.readBalance ?? defaultReadBalance;
   const account = await read(walletAddress, usdc.code, usdc.issuer);
   const balance = integerUnits(account.balance) ?? 0n;
   const now = deps.now ?? Math.floor(Date.now() / 1000);
 
-  let committed = 0n;
-  for (const hold of await listOpenHoldsForClient(db, walletAddress, now)) {
-    const amount = integerUnits(hold.depositAmount);
-    if (amount !== undefined) committed += amount;
-  }
+  const openHolds = await listOpenHoldsForClient(db, walletAddress, now);
+  // A hold whose anchor transfer has not completed yet means the client's
+  // custodial balance cannot be safely attributed: pending deposits share
+  // one account, so nothing is withdrawable until they resolve. A hold
+  // whose transfer *has* completed leaves its USDC unallocated (still
+  // available to reuse or return) until it is actually funded into escrow.
+  const hasPendingAnchorDeposit = openHolds.some(
+    (hold) => hold.anchorDepositStatus !== "completed",
+  );
+  const committed = hasPendingAnchorDeposit ? balance : 0n;
   const reservedForReturns = await sumPendingWithdrawalReservations(db, walletAddress);
   const unallocated = balance > committed + reservedForReturns ? balance - committed - reservedForReturns : 0n;
   const minimum = deps.withdrawalMinimum ? integerUnits(deps.withdrawalMinimum) : undefined;
