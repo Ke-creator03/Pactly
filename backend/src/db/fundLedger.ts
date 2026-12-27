@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
 import { fundLedger, type FundLedgerKind } from "./schema.js";
@@ -32,7 +32,7 @@ export function insertFundLedgerSync(
 export async function listFundLedger(db: Db, walletAddress: string): Promise<FundLedgerRow[]> {
   return db.select().from(fundLedger)
     .where(eq(fundLedger.walletAddress, walletAddress))
-    .orderBy(desc(fundLedger.createdAt), desc(fundLedger.id));
+    .orderBy(desc(fundLedger.createdAt), desc(sql`rowid`));
 }
 
 export async function getBookingAllocation(db: Db, walletAddress: string, bookingId: string): Promise<FundLedgerRow | undefined> {

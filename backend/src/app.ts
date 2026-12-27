@@ -3473,10 +3473,6 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (!amount) {
       return c.json({ code: "invalid_request", message: "amount is required." }, 400);
     }
-    const assertion = await verifyMoneyAssertionToken(c.req.header(ASSERTION_HEADER) ?? "").catch(() => null);
-    if (assertion?.walletAddress !== c.get("walletAddress")) {
-      return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
-    }
     try {
       return c.json(await startCashOut(db, c.get("walletAddress"), amount, resolvedCashOutDeps));
     } catch (error) {

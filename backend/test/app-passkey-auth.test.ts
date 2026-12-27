@@ -170,6 +170,15 @@ test("a full registration creates the user with a custodial wallet, signs them i
           throw new Error("friendbot offline in this test");
         },
       },
+      cashOutDeps: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => `[[CURRENCIES]]\ncode = "USDC"\nissuer = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"\n`,
+          json: async () => ({}),
+        }) as any,
+        readBalance: async () => ({ balance: "0", hasTrustline: false }),
+      },
     });
     const { token, walletAddress } = await registerWithPasskey(app, "Ada");
     assert.match(walletAddress, /^G[A-Z2-7]{55}$/);
@@ -188,7 +197,21 @@ test("a full registration creates the user with a custodial wallet, signs them i
     // GET /me/account reports the flags and retries readiness lazily.
     const me = await app.request("/me/account", { headers: { authorization: `Bearer ${token}` } });
     assert.equal(me.status, 200);
-    assert.deepEqual(await me.json(), { walletAddress, displayName: "Ada", funded: false, usdcTrustline: false });
+    assert.deepEqual(await me.json(), {
+      walletAddress,
+      displayName: "Ada",
+      funded: false,
+      usdcTrustline: false,
+      unallocatedBalance: "0",
+      unallocated: {
+        balance: "0",
+        unallocated: "0",
+        unallocatedBalance: "0",
+        asset: "USDC",
+        hasTrustline: false,
+        belowWithdrawalMinimum: false,
+      },
+    });
     await tick();
     assert.equal(friendbotCalls.length, 2);
   } finally {
