@@ -20,8 +20,8 @@ import assert from "node:assert/strict";
 import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 
-import { createApp } from "../src/app.js";
 import { createFakeClock } from "../src/clock.js";
+import { createTestApp } from "./appHelper.js";
 import { insertAdminDecisionAuditSync } from "../src/db/adminDecisionAudit.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { insertBooking, updateEscrowContractIdSync, updateEscrowStateSync } from "../src/db/bookings.js";
@@ -43,7 +43,7 @@ interface PageEnvelope<T> {
 }
 
 async function walkAllPages<T>(
-  app: ReturnType<typeof createApp>,
+  app: ReturnType<typeof createTestApp>,
   basePath: string,
   headers: Record<string, string>,
   limit: number,
@@ -150,7 +150,7 @@ test("GET /me/bookings and /me/provider/bookings: walks 250 rows with ties, null
       expectedIds.add(id);
     }
 
-    const app = createApp(result.db, {
+    const app = createTestApp(result.db, {
       clock,
       usdcTrustlineDeps: {
         resolveUsdcAsset: async () => ({
@@ -303,7 +303,7 @@ test("GET /me/events, /admin/applications, /admin/audit, /admin/shop-reports, an
       categoryId,
       isApproved: true,
     });
-    const app = createApp(result.db, { clock });
+    const app = createTestApp(result.db, { clock });
     const clientHeaders = await bearer(clientWallet);
     const adminHeaders = await bearer(DISPUTE_RESOLVER_ADMIN_WALLET);
 

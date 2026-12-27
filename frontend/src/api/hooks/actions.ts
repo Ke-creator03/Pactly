@@ -137,8 +137,8 @@ export function useAdminDisputes(session: Session | undefined, options: Paginate
     queryKey: queryKeys.admin.disputes(session?.walletAddress, limit),
     staleTime: STALE_TIMES.admin,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
-      apiGet<AdminDisputesResponse>(buildPaginatedPath("/admin/disputes", { limit, cursor: pageParam }), session?.token),
+    queryFn: ({ pageParam, signal }) =>
+      apiGet<AdminDisputesResponse>(buildPaginatedPath("/admin/disputes", { limit, cursor: pageParam }), session?.token, { signal }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(session),
     retry: false,

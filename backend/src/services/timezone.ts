@@ -79,6 +79,10 @@ export interface ZonedClock {
 }
 
 export interface ZonedDateTime extends LocalDate, ZonedClock {
+  /** Hour in 24-hour clock (0..23). */
+  hour: number;
+  /** Minute within the hour (0..59). */
+  minute: number;
   /** Seconds within the current minute (0..59). */
   second: number;
 }
@@ -122,6 +126,8 @@ export function zonedDateTime(startsAt: number, timeZone: string): ZonedDateTime
     month: Number(value("month")),
     day: Number(value("day")),
     weekday,
+    hour,
+    minute,
     minuteOfDay: hour * 60 + minute,
     second,
   };
@@ -305,4 +311,70 @@ export function localDateWindowInTimeZone(
   const endDate = addLocalDays({ year, month, day }, days);
   const end = localDateToEpochSeconds(timeZone, endDate.year, endDate.month, endDate.day, 0);
   return { rangeStart: start, rangeEnd: end };
+}
+
+/** The shop-local calendar date as `YYYY-MM-DD`. */
+export function zonedDateString(startsAt: number, timeZone: string): string {
+  const { year, month, day } = zonedDateTime(startsAt, timeZone);
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Turns a wall-clock time in `timeZone` into a UTC epoch second. Runs a
+ * short fixed-point pass so a DST offset change between the guess and the
+ * answer is resolved against the zone's own offset at the result. */
+export function zonedDateTimeToEpochSeconds(
+  local: Pick<ZonedDateTime, "year" | "month" | "day" | "hour" | "minute" | "second">,
+  timeZone: string,
+): number {
+  const localAsUtc = Math.floor(
+    Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute, local.second) / 1000,
+  );
+  let guess = localAsUtc;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = localAsUtc - timeZoneOffsetSeconds(guess, timeZone);
+    if (next === guess) break;
+    guess = next;
+  }
+  return guess;
+}
+
+function addCalendarDays(
+  local: Pick<ZonedDateTime, "year" | "month" | "day" | "hour" | "minute" | "second">,
+  days: number,
+): Pick<ZonedDateTime, "year" | "month" | "day" | "hour" | "minute" | "second"> {
+  const date = new Date(Date.UTC(local.year, local.month - 1, local.day + days));
+  return {
+    year: date.getUTCFullYear(),
+    month: date.getUTCMonth() + 1,
+    day: date.getUTCDate(),
+    hour: local.hour,
+    minute: local.minute,
+    second: local.second,
+  };
+}
+
+/** Weekly occurrence instants that keep the same local wall-clock start
+ * time in `timeZone`. Across a DST change the UTC gap is therefore not a
+ * fixed 604800 seconds -- the local hour stays put. */
+export function weeklyOccurrenceStarts(
+  firstStartsAt: number,
+  occurrenceCount: number,
+  timeZone: string,
+  intervalWeeks = 1,
+): number[] {
+  if (!Number.isInteger(occurrenceCount) || occurrenceCount < 0) {
+    throw new RangeError("occurrenceCount must be a non-negative integer");
+  }
+  if (!Number.isInteger(intervalWeeks) || intervalWeeks < 1) {
+    throw new RangeError("intervalWeeks must be a positive integer");
+  }
+  if (occurrenceCount === 0) return [];
+  const zone = isValidTimeZone(timeZone) ? timeZone : DEFAULT_PROVIDER_TIMEZONE;
+  const firstLocal = zonedDateTime(firstStartsAt, zone);
+  const starts = [firstStartsAt];
+  for (let index = 1; index < occurrenceCount; index += 1) {
+    const local = addCalendarDays(firstLocal, index * intervalWeeks * 7);
+    starts.push(zonedDateTimeToEpochSeconds(local, zone));
+  }
+  return starts;
 }

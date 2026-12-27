@@ -12,7 +12,6 @@ import { fileURLToPath } from "node:url";
 
 import { getTableColumns, getTableName, isTable } from "drizzle-orm";
 
-import { createApp } from "../src/app.js";
 import {
   asEpochMs,
   asEpochSeconds,
@@ -36,9 +35,9 @@ import {
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getJob } from "../src/db/jobs.js";
 import * as schema from "../src/db/schema.js";
-import { runRunnerTicksOnce } from "../src/runner.js";
 import { holdSlot } from "../src/services/booking.js";
 import { getTryRate, resetRateCacheForTests } from "../src/services/rate.js";
+import { createTestApp, runTestRunnerTicksOnce } from "./appHelper.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile, sessionJwt } from "./helpers.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -167,7 +166,7 @@ test("backward-moving clock invalidates rate cache and keeps runner job duration
   const result = openTestDatabase();
   try {
     const jobClock = createFakeClock(1_700_000_100_000);
-    await runRunnerTicksOnce(result.db, {
+    await runTestRunnerTicksOnce(result.db, {
       clock: jobClock,
       jobs: [
         {
@@ -264,7 +263,7 @@ test("serverless per-request app composition respects each request's injected cl
 
     // Request 1 builds a fresh app (mirroring `api/index.ts`) at t = 0: JWT valid, hold live.
     const token = await sessionJwt(clientWallet, { clock });
-    const appReq1 = createApp(result.db, { clock });
+    const appReq1 = createTestApp(result.db, { clock });
     const res1 = await appReq1.request(`/bookings/${hold.bookingId}`, {
       headers: { authorization: `Bearer ${token}` },
     });
@@ -274,7 +273,7 @@ test("serverless per-request app composition respects each request's injected cl
 
     // Request 2 builds a fresh app after advancing clock past JWT TTL (300s).
     clock.advanceSeconds(301);
-    const appReq2 = createApp(result.db, { clock });
+    const appReq2 = createTestApp(result.db, { clock });
     const res2 = await appReq2.request(`/bookings/${hold.bookingId}`, {
       headers: { authorization: `Bearer ${token}` },
     });
@@ -284,7 +283,7 @@ test("serverless per-request app composition respects each request's injected cl
     // Request 3 builds a fresh app after advancing clock past hold expiry (> 600s) with a fresh JWT.
     clock.advanceSeconds(300);
     const renewedToken = await sessionJwt(clientWallet, { clock });
-    const appReq3 = createApp(result.db, { clock });
+    const appReq3 = createTestApp(result.db, { clock });
     const res3 = await appReq3.request(`/bookings/${hold.bookingId}/lock`, {
       method: "POST",
       headers: { authorization: `Bearer ${renewedToken}`, "content-type": "application/json" },

@@ -127,6 +127,9 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `email_notices` | `created_at` | `createdAt` | **epoch seconds** | When the bounce/complaint in-app notice was created |
 | `email_notices` | `acknowledged_at` | `acknowledgedAt` | **epoch seconds** | When the user acknowledged the in-app notice |
 | `cache_entries` | `fetched_at_ms` | `fetchedAtMs` | **epoch ms** | When the cached anchor discovery/price entry was fetched |
+| `booking_series` | `first_starts_at` | `firstStartsAt` | **epoch seconds** | UTC epoch seconds of the first occurrence in the series |
+| `booking_series` | `hold_expires_at` | `holdExpiresAt` | **epoch seconds** | Shared hold expiry across every occurrence in the series |
+| `booking_series` | `created_at` | `createdAt` | **epoch ms** | When the booking series row was created |
 
 ## Expiry Boundary Rule
 

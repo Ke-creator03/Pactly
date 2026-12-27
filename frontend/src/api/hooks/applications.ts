@@ -78,9 +78,9 @@ type VerifiedSessionsResponse = T.VerifiedSessionsResponse;
 export function useOwnProviderApplication(session: Session | undefined) {
   return useQuery({
     queryKey: queryKeys.me.application(session?.walletAddress),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       try {
-        const response = await apiGet<OwnProviderApplicationResponse>("/me/provider/application", session?.token);
+        const response = await apiGet<OwnProviderApplicationResponse>("/me/provider/application", session?.token, { signal });
         return response.application;
       } catch (error) {
         if (error instanceof ApiError && error.code === "NO_APPLICATION") {
@@ -142,10 +142,11 @@ export function useAdminApplications(session: Session | undefined, options: Pagi
     queryKey: queryKeys.admin.applications(session?.walletAddress, limit),
     staleTime: STALE_TIMES.admin,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       apiGet<AdminApplicationsResponse>(
         buildPaginatedPath("/admin/applications", { limit, cursor: pageParam }),
         session?.token,
+        { signal },
       ),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(session),

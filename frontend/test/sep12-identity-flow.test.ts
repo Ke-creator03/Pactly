@@ -82,23 +82,29 @@ test("LocalCurrencyPanel renders the form from the backend's fields/existing nam
     fields,
     existing: { full_name: "Jane Doe" },
   };
-  const queryClient = new QueryClient();
-  const html = renderToStaticMarkup(
-    createElement(
-      QueryClientProvider,
-      { client: queryClient },
-      createElement(LocalCurrencyPanel, {
-        deposit,
-        amount: "10000000",
-        busy: false,
-        onSimulate: () => {},
-        onRetry: () => {},
-        onSubmitIdentity: async () => {},
-      }),
-    ),
-  );
-  assert.ok(html.includes("Full name (required)"));
-  assert.ok(html.includes("Jane Doe"));
-  assert.ok(html.includes("ID scan (required)"));
-  assert.ok(html.includes("Upload this document directly with the anchor"));
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(LocalCurrencyPanel, {
+          deposit,
+          amount: "10000000",
+          busy: false,
+          onSimulate: () => {},
+          onRetry: () => {},
+          onSubmitIdentity: async () => {},
+        }),
+      ),
+    );
+    assert.ok(html.includes("Full name (required)"));
+    assert.ok(html.includes("Jane Doe"));
+    assert.ok(html.includes("ID scan (required)"));
+    assert.ok(html.includes("Upload this document directly with the anchor"));
+  } finally {
+    queryClient.clear();
+  }
 });

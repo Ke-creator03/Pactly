@@ -22,6 +22,7 @@ import { Hono } from "hono";
 import { createApp } from "../backend/src/app.js";
 import { systemClock, type Clock } from "../backend/src/clock.js";
 import { config as appConfig, shouldSeedDemoData, type Config } from "../backend/src/config.js";
+import { productionAppDependencies, productionRunnerDependencies } from "../backend/src/composition.js";
 import { AnchorCacheStore } from "../backend/src/cache/store.js";
 import { closeDatabase, openDatabase } from "../backend/src/db/client.js";
 import { listCategories } from "../backend/src/db/categories.js";
@@ -167,11 +168,11 @@ async function handle(
       execute: async (databasePath) => {
         const database = openDatabase(databasePath, { ephemeral: true });
         try {
-          bindTrustlessWorkCircuit(database.db);
+          bindTrustlessWorkCircuit(database.db, clock);
           if (rewritten.pathname.includes("/bookings") || rewritten.pathname === "/api/health") {
             const decision = await decideServerlessReconcile(database.db, rewritten.pathname);
-            await runRunnerTicksOnce(database.db, {
-              clock,
+            await runRunnerTicksOnce({
+              ...productionRunnerDependencies(database.db, appConfig, clock),
               bookingId: decision.bookingId,
               skipReconcile: !decision.runReconcile,
             });
@@ -179,8 +180,8 @@ async function handle(
           const root = new Hono();
           root.route(
             "/api",
-            createApp(database.db, {
-              clock,
+            createApp({
+              ...productionAppDependencies(database.db, appConfig, clock),
               passkeySponsorAvailable: false,
               walletLoginAvailable: false,
               cacheStore: new AnchorCacheStore(database.sqlite),

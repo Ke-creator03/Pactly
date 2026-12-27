@@ -16,6 +16,7 @@ import { createApp, type App } from "./app.js";
 import { systemClock, type Clock } from "./clock.js";
 import { AnchorCacheStore } from "./cache/store.js";
 import { config, formatStartupSummary, shouldSeedDemoData, type Config } from "./config.js";
+import { productionAppDependencies, productionRunnerDependencies } from "./composition.js";
 import { closeDatabase, openDatabase, type Db, type OpenDatabaseResult } from "./db/client.js";
 import { listCategories } from "./db/categories.js";
 import { acquireServerLock, checkIntegrity, IntegrityCheckError } from "./db/maintenance.js";
@@ -102,8 +103,8 @@ export function boot(clock: Clock = systemClock): Promise<BootedServer> {
         const { db, sqlite } = database;
         await seedIfEmpty(db, clock, config);
         console.log(formatStartupSummary(config));
-        const runner = startRunner(db, {
-          clock,
+        const runner = startRunner({
+          ...productionRunnerDependencies(db, config, clock),
           maintenance: {
             sqlite,
             backupDir: config.backupDir,
@@ -114,7 +115,11 @@ export function boot(clock: Clock = systemClock): Promise<BootedServer> {
         });
         console.info("[runner] started; see docs/runbooks/workers.md for scheduled-job checks");
         let shuttingDown = false;
-        const app = createApp(db, { clock, isShuttingDown: () => shuttingDown, cacheStore: new AnchorCacheStore(sqlite) });
+        const app = createApp({
+          ...productionAppDependencies(db, config, clock),
+          isShuttingDown: () => shuttingDown,
+          cacheStore: new AnchorCacheStore(sqlite),
+        });
         const shutdown = createShutdown({
           runner,
           refuseRequests: () => {

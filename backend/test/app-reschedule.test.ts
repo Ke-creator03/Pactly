@@ -10,8 +10,8 @@ import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createApp } from "../src/app.js";
 import { createFakeClock, type Clock } from "../src/clock.js";
+import { createTestApp } from "./appHelper.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { getSlotByProviderAndStart, replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getBookingById, updateEscrowContractId, updateEscrowState } from "../src/db/bookings.js";
@@ -100,7 +100,7 @@ test("a locked booking moves inside the window, keeping its escrow, and is refus
       { ...FAKE_USDC_DEPS, clock },
     );
 
-    const app = createApp(result.db, { clock });
+    const app = createTestApp(result.db, { clock });
     const movingHeaders = await bearer(CLIENT_MOVING, clock);
 
     const moved = await app.request(`/bookings/${moving.bookingId}/reschedule`, {
@@ -223,7 +223,7 @@ test("a missing or non-integer slotStartsAt is a 400", async () => {
       FAKE_USDC_DEPS,
     );
 
-    const app = createApp(result.db);
+    const app = createTestApp(result.db);
     const headers = await bearer(CLIENT_MOVING);
     for (const body of [{}, { slotStartsAt: "tomorrow" }, { slotStartsAt: 1.5 }]) {
       const response = await app.request(`/bookings/${booking.bookingId}/reschedule`, {

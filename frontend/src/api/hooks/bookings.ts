@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData, type QueryKey } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "../client";
+import { apiDelete, apiGet, apiPost, apiPut, ApiError, createIdempotencyKey } from "../client";
 import { queryKeys, STALE_TIMES, pollWhile } from "../keys";
 import { applyMutationInvalidations } from "../mutations";
 import {
@@ -124,8 +124,13 @@ export function lockDeposit(bookingId: string, session: Session, rebuild = false
   return apiPost<LockResponse>(`/bookings/${bookingId}/lock`, { rebuild, anchorQuoteId }, session.token);
 }
 
-export function fundDeposit(bookingId: string, session: Session, assertionToken?: string): Promise<FundResponse> {
-  return apiPost<FundResponse>(`/bookings/${bookingId}/fund`, {}, session.token, { assertionToken });
+export function fundDeposit(
+  bookingId: string,
+  session: Session,
+  assertionToken?: string,
+  idempotencyKey?: string,
+): Promise<FundResponse> {
+  return apiPost<FundResponse>(`/bookings/${bookingId}/fund`, {}, session.token, { assertionToken, idempotencyKey });
 }
 
 /** `GET /bookings/:id` once, outside the poll -- what the booking screen
@@ -183,9 +188,12 @@ export async function fundDepositWithRetry(
   delayMs = 2500,
 ): Promise<FundResponse> {
   const REJECTED_RETRY_WINDOW_MS = 30_000;
+  // Issue #276: one idempotency key for this user action, reused on every
+  // retry so a replay returns the stored response of the first attempt.
+  const idempotencyKey = createIdempotencyKey();
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      return await fundDeposit(bookingId, session, assertionToken);
+      return await fundDeposit(bookingId, session, assertionToken, idempotencyKey);
     } catch (error) {
       const withinRejectedWindow = Date.now() - deploySubmittedAtMs < REJECTED_RETRY_WINDOW_MS;
       const retryable =
@@ -207,7 +215,7 @@ export async function fundDepositWithRetry(
 export function useProof(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.proof(id),
-    queryFn: () => apiGet<ProofResponse>(`/proof/${id}`),
+    queryFn: ({ signal }) => apiGet<ProofResponse>(`/proof/${id}`, undefined, { signal }),
     enabled: Boolean(id),
     retry: false,
   });
@@ -224,7 +232,7 @@ const BOOKING_POLL_INTERVAL_MS = 2000;
 export function useBooking(bookingId: string | undefined, session: Session | undefined, options: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: queryKeys.booking(bookingId, session?.walletAddress),
-    queryFn: () => apiGet<BookingView>(`/bookings/${bookingId}`, session?.token),
+    queryFn: ({ signal }) => apiGet<BookingView>(`/bookings/${bookingId}`, session?.token, { signal }),
     enabled: Boolean(bookingId && session) && (options.enabled ?? true),
     retry: false,
     // Review follow-up: stop polling once a terminal `escrowState` is seen
@@ -298,14 +306,15 @@ export function useMyBookings(session: Session | undefined, options: PaginatedLi
     [session?.walletAddress, limit],
   );
   const fetchPage = useCallback(
-    (cursor?: string) => apiGet<MyBookingsResponse>(buildPaginatedPath("/me/bookings", { limit, cursor }), session?.token),
+    (cursor?: string, signal?: AbortSignal) =>
+      apiGet<MyBookingsResponse>(buildPaginatedPath("/me/bookings", { limit, cursor }), session?.token, { signal }),
     [limit, session?.token],
   );
   const query = useInfiniteQuery({
     queryKey,
     staleTime: STALE_TIMES.bookings,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(session),
     retry: false,
@@ -331,8 +340,8 @@ export function useMyEvents(session: Session | undefined, options: PaginatedList
     queryKey: queryKeys.me.events(session?.walletAddress, limit),
     staleTime: STALE_TIMES.events,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
-      apiGet<MyEventsResponse>(buildPaginatedPath("/me/events", { limit, cursor: pageParam }), session?.token),
+    queryFn: ({ pageParam, signal }) =>
+      apiGet<MyEventsResponse>(buildPaginatedPath("/me/events", { limit, cursor: pageParam }), session?.token, { signal }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(session),
     retry: false,
@@ -354,15 +363,19 @@ export function useProviderBookings(session: Session | undefined, options: Pagin
     [session?.walletAddress, limit],
   );
   const fetchPage = useCallback(
-    (cursor?: string) =>
-      apiGet<ProviderBookingsResponse>(buildPaginatedPath("/me/provider/bookings", { limit, cursor }), session?.token),
+    (cursor?: string, signal?: AbortSignal) =>
+      apiGet<ProviderBookingsResponse>(
+        buildPaginatedPath("/me/provider/bookings", { limit, cursor }),
+        session?.token,
+        { signal },
+      ),
     [limit, session?.token],
   );
   const query = useInfiniteQuery({
     queryKey,
     staleTime: STALE_TIMES.bookings,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(session),
     retry: false,
