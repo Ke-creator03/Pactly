@@ -9,7 +9,7 @@ import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExis
 
 import type { Db } from "./client.js";
 import { slotNotOnClosedDate } from "./closedDates.js";
-import { availabilitySlots, bookings } from "./schema.js";
+import { availabilitySlots, bookings, waitlistEntries } from "./schema.js";
 
 /** Issue #359: a slot is on a live calendar when it is the shop's own default
  * one (no staff id) or its staff member is still active. Every client-facing
@@ -59,6 +59,17 @@ function activeBookingForSlot(now: number) {
       // `refunded` above.
       and(isNull(bookings.escrowState), gt(bookings.holdExpiresAt, now)),
     ),
+  );
+}
+
+/** Issue #265: a slot under a live waitlist offer is reserved for the
+ * matched client's first claim and is not general sale, so client-facing
+ * open-slot lists exclude it exactly like a held slot. */
+function slotUnderLiveWaitlistOffer(now: number) {
+  return and(
+    eq(waitlistEntries.offeredSlotId, availabilitySlots.id),
+    eq(waitlistEntries.status, "offered"),
+    gt(waitlistEntries.offerExpiresAt, now),
   );
 }
 
@@ -160,6 +171,7 @@ export async function listEarliestFutureSlotsByProvider(
         slotOnActiveCalendar(),
         // Story 3.4: a held or locked slot is never advertised on a card.
         notExists(db.select({ one: sql`1` }).from(bookings).where(activeBookingForSlot(now))),
+        notExists(db.select({ one: sql`1` }).from(waitlistEntries).where(slotUnderLiveWaitlistOffer(now))),
       ),
     )
     .orderBy(asc(availabilitySlots.providerProfileId), asc(availabilitySlots.startsAt));
@@ -228,6 +240,7 @@ export async function listOpenFutureSlots(
     slotNotOnClosedDate(),
     slotOnActiveCalendar(),
     notExists(db.select({ one: sql`1` }).from(bookings).where(activeBookingForSlot(now))),
+        notExists(db.select({ one: sql`1` }).from(waitlistEntries).where(slotUnderLiveWaitlistOffer(now))),
   ];
   const scope = staffScope(options.staffId);
   if (scope) conditions.push(scope);
@@ -323,6 +336,7 @@ export async function listOpenSlotsInRange(
         slotNotOnClosedDate(),
         slotOnActiveCalendar(),
         notExists(db.select({ one: sql`1` }).from(bookings).where(activeBookingForSlot(now))),
+        notExists(db.select({ one: sql`1` }).from(waitlistEntries).where(slotUnderLiveWaitlistOffer(now))),
       ),
     )
     .orderBy(asc(availabilitySlots.startsAt));

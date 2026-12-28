@@ -65,6 +65,7 @@ import {
   TERMINAL_ESCROW_STATES,
   type ReconcilableBooking,
 } from "../../db/bookings.js";
+import { matchWaitlistForBookingSlotSync } from "../../services/waitlist.js";
 import {
   isAnomalyBackedOff,
   listOpenAnomaliesForContract,
@@ -629,6 +630,11 @@ export async function processEscrowRow(
       }
       return { inserted, wrote };
     });
+    if (result.wrote && toApply.escrowState === "refunded") {
+      // Issue #265: the refund frees the slot; offer it to the waitlist
+      // before it returns to general sale.
+      matchWaitlistForBookingSlotSync(db, booking.id);
+    }
     outcome = !result.inserted ? "duplicate" : result.wrote ? "applied" : "none";
     if (publishedEventId !== undefined) notifyStreamSubscribers(booking.id);
   }

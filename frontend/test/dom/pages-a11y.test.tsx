@@ -14,7 +14,7 @@ import { createFakeWallet, TEST_SESSION } from "../harness/fakeWallet.js";
 import {
   FUTURE_SLOT,
   makeAdminDisputesResponse,
-  makeBookingView,
+  makeHeldBookingView,
   makeCategory,
   makeClientBookingListItem,
   makeHold,
@@ -45,7 +45,7 @@ test("booking page passes the accessibility audit", async () => {
     .on("GET", "/quote", () => ({ body: makeQuote() }))
     .on("GET", "/rate", () => ({ body: makeRate() }))
     .on("POST", "/bookings/hold", () => ({ body: makeHold() }))
-    .on("GET", "/bookings/b1", () => ({ body: makeBookingView() }));
+    .on("GET", "/bookings/b1", () => ({ body: makeHeldBookingView() }));
   cleanups.push(api.install());
   const wallet = createFakeWallet();
   cleanups.push(wallet.restore);
