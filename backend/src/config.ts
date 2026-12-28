@@ -66,7 +66,7 @@ function isLocalOrigin(origin: string): boolean {
 
 type EnvMap = Record<string, string | undefined>;
 
-function makeReaders(env: EnvMap) {
+function makeReaders(env: EnvMap, warn: (message: string) => void) {
   /** A variable that must be set to a non-empty value. */
   function required(name: string): string {
     const value = env[name];
@@ -93,9 +93,12 @@ function makeReaders(env: EnvMap) {
   function environment(name: string): PactlyEnvironment {
     const raw = env[name];
     if (raw === undefined || raw.trim() === "") {
-      throw new ConfigError(
-        `Missing required environment variable ${name} (must be "development", "test", or "production"; see .env.example)`,
+      warn(
+        `[config] warning: ${name} is unset; defaulting to "development" ` +
+          `(set ${name}=development, test, or production explicitly; ` +
+          `production checks are enforced when ${name}=production)`,
       );
+      return "development";
     }
     const value = raw.trim();
     if (!VALID_ENVIRONMENTS.includes(value as PactlyEnvironment)) {
@@ -222,7 +225,9 @@ function makeReaders(env: EnvMap) {
 
 export interface Config {
   /** Explicit deployment profile: `development`, `test`, or `production`
-   * (issue #330). Read once from `PACTLY_ENV`. */
+   * (issue #330). Read once from `PACTLY_ENV`; defaults to `development`
+   * with a logged warning when unset so existing deployments and local
+   * `.env` files keep booting until configured explicitly. */
   environment: PactlyEnvironment;
   /** Whether empty-database boot may seed the demo catalog. Defaults to
    * `true` in `development` and `false` in `test`/`production`; may be
@@ -462,7 +467,15 @@ function validateProductionConfig(
   }
 }
 
-export function loadConfigFromEnv(env: EnvMap = process.env): Config {
+export interface LoadConfigOptions {
+  warn?: (message: string) => void;
+}
+
+export function loadConfigFromEnv(
+  env: EnvMap = process.env,
+  options: LoadConfigOptions = {},
+): Config {
+  const warn = options.warn ?? console.warn;
   const {
     required,
     declared,
@@ -477,7 +490,7 @@ export function loadConfigFromEnv(env: EnvMap = process.env): Config {
     optionalPath,
     databasePath,
     secret,
-  } = makeReaders(env);
+  } = makeReaders(env, warn);
 
   const environment = readEnvironment("PACTLY_ENV");
   const isProd = environment === "production";

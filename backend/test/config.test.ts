@@ -90,18 +90,64 @@ async function runBackendExpectFailure(env: NodeJS.ProcessEnv): Promise<{ code: 
   return { code, stderr };
 }
 
-test("exits 1 and names PACTLY_ENV when PACTLY_ENV is unset or invalid", async () => {
-  const missingEnv = baseEnv(await freePort());
-  delete missingEnv.PACTLY_ENV;
-  const missing = await runBackendExpectFailure(missingEnv);
-  assert.equal(missing.code, 1);
-  assert.match(missing.stderr, /PACTLY_ENV/);
-
+test("exits 1 and names PACTLY_ENV when PACTLY_ENV is invalid", async () => {
   const invalidEnv = baseEnv(await freePort());
   invalidEnv.PACTLY_ENV = "staging";
   const invalid = await runBackendExpectFailure(invalidEnv);
   assert.equal(invalid.code, 1);
   assert.match(invalid.stderr, /PACTLY_ENV/);
+});
+
+test("unset PACTLY_ENV warns, defaults to development, and starts without production checks", async () => {
+  const warnings: string[] = [];
+  const unsetUnitEnv = baseEnv(3001);
+  delete unsetUnitEnv.PACTLY_ENV;
+  const cfg = loadConfigFromEnv(unsetUnitEnv, { warn: (msg) => warnings.push(msg) });
+  assert.equal(cfg.environment, "development");
+  assert.equal(cfg.seedDemoData, true);
+  assert.equal(cfg.passkeyRpId, "localhost");
+  assert.equal(cfg.friendbotUrl, "https://friendbot.stellar.org");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /PACTLY_ENV/);
+  assert.match(warnings[0]!, /development/);
+
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv(port),
+    DATABASE_PATH: join(mkdtempSync(join(tmpdir(), "pactly-boot-unset-")), "pactly.db"),
+  };
+  delete env.PACTLY_ENV;
+  const child = startBackend(env);
+  let stdout = "";
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const exited = new Promise<number | null>((done) => child.on("exit", done));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const listening = new Promise<void>((done) => {
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+        if (stdout.includes("listening")) done();
+      });
+    });
+    const outcome = await Promise.race([
+      listening.then(() => "listening" as const),
+      exited.then(() => "exited" as const),
+      new Promise<"timeout">((done) => {
+        timer = setTimeout(() => done("timeout"), 15_000);
+      }),
+    ]);
+    assert.equal(outcome, "listening", `backend did not start with unset PACTLY_ENV; stderr: ${stderr}`);
+    assert.match(stderr, /warning: PACTLY_ENV is unset/i);
+    assert.match(stdout, /\[config\] profile=development/);
+    const response = await fetch(`http://localhost:${port}/health`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "ok" });
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+    await exited;
+  }
 });
 
 test("exits 1 and names the variable when a required one is unset", async () => {
