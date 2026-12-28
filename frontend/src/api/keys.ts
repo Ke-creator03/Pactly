@@ -27,6 +27,7 @@ export const queryKeys = {
       limit === undefined
         ? (["me", "provider", "bookings", wallet] as const)
         : (["me", "provider", "bookings", wallet, limit] as const),
+    account: (wallet: string | undefined) => ["me", "account", wallet] as const,
     cashOut: (wallet: string | undefined) => ["me", "provider", "cash-out", wallet] as const,
     cashOutBalance: (wallet: string | undefined) =>
       ["me", "provider", "cash-out", wallet, "balance"] as const,

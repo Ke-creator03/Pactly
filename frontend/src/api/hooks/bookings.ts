@@ -32,6 +32,7 @@ type FundResponse = T.FundResponse;
 type HoldSlotResponse = T.HoldSlotResponse;
 type LockResponse = T.LockResponse;
 type MyBookingsResponse = T.MyBookingsResponse;
+type AccountResponse = T.AccountResponse;
 type MyEventsResponse = T.MyEventsResponse;
 type OpenDisputeResponse = T.OpenDisputeResponse;
 type ProofResponse = T.ProofResponse;
@@ -251,6 +252,17 @@ export function useBooking(bookingId: string | undefined, session: Session | und
 // duplicates. Booking list polling refreshes ONLY the first page so pages
 // already loaded via "Load more" are never re-fetched on every tick.
 // ---------------------------------------------------------------------------
+
+/** `GET /me/account` -- the signed-in client's custodial account balance,
+ * including unallocated funds available to reuse or return. */
+export function useMyAccount(session: Session | undefined) {
+  return useQuery({
+    queryKey: queryKeys.me.account(session?.walletAddress),
+    queryFn: () => apiGet<AccountResponse>("/me/account", session?.token),
+    enabled: Boolean(session),
+    retry: false,
+  });
+}
 
 const BOOKING_LIST_POLL_INTERVAL_MS = 15_000;
 

@@ -63,6 +63,7 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `cash_outs` | `created_at` | `createdAt` | **epoch seconds** | When the SEP-6 cash-out was initiated |
 | `cash_outs` | `updated_at` | `updatedAt` | **epoch seconds** | Last update/poll of the cash-out |
 | `cash_outs` | `sent_at` | `sentAt` | **epoch seconds** | When the cash-out USDC payment was confirmed on chain |
+| `fund_ledger` | `created_at` | `createdAt` | **epoch seconds** | When the unallocated-funds ledger row was written |
 | `anchor_status_transitions` | `created_at` | `createdAt` | **epoch seconds** | When the anchor status transition was recorded |
 | `used_challenge_nonces` | `expires_at` | `expiresAt` | **epoch ms** | SEP-10 challenge timebound maxTime (`maxTime * 1000`) |
 | `used_challenge_nonces` | `used_at` | `usedAt` | **epoch ms** | When the challenge nonce was redeemed |

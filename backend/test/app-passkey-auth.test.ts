@@ -167,6 +167,15 @@ test("a full registration creates the user with a custodial wallet, signs them i
           throw new Error("friendbot offline in this test");
         },
       },
+      cashOutDeps: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => `[[CURRENCIES]]\ncode = "USDC"\nissuer = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"\n`,
+          json: async () => ({}),
+        }) as any,
+        readBalance: async () => ({ balance: "0", hasTrustline: false }),
+      },
     });
     const { token, walletAddress } = await registerWithPasskey(app, "Ada");
     assert.match(walletAddress, /^G[A-Z2-7]{55}$/);
@@ -185,7 +194,21 @@ test("a full registration creates the user with a custodial wallet, signs them i
     // GET /me/account reports the flags and retries readiness lazily.
     const me = await app.request("/me/account", { headers: { authorization: `Bearer ${token}` } });
     assert.equal(me.status, 200);
-    assert.deepEqual(await me.json(), { walletAddress, displayName: "Ada", funded: false, usdcTrustline: false });
+    assert.deepEqual(await me.json(), {
+      walletAddress,
+      displayName: "Ada",
+      funded: false,
+      usdcTrustline: false,
+      unallocatedBalance: "0",
+      unallocated: {
+        balance: "0",
+        unallocated: "0",
+        unallocatedBalance: "0",
+        asset: "USDC",
+        hasTrustline: false,
+        belowWithdrawalMinimum: false,
+      },
+    });
     await tick();
     assert.equal(friendbotCalls.length, 2);
   } finally {
@@ -321,6 +344,35 @@ test("POST /me/sign refuses a transaction outside the signing policy with 403 an
     assert.equal(((await bad.json()) as { code: string }).code, "invalid_request");
     const missing = await postJson(app, "/me/sign", {}, token);
     assert.equal(missing.status, 400);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /me/account still answers when the anchor cannot be reached", async () => {
+  const result = openTestDatabase();
+  try {
+    const app = createTestApp(result.db, {
+      accountReadyDeps: {
+        fetchImpl: async () => {
+          throw new Error("friendbot offline in this test");
+        },
+      },
+      cashOutDeps: {
+        fetchImpl: async () => {
+          throw new Error("anchor offline in this test");
+        },
+        readBalance: async () => {
+          throw new Error("horizon offline in this test");
+        },
+      },
+    });
+    const { token, walletAddress } = await registerWithPasskey(app, "Ada");
+    const me = await app.request("/me/account", { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(me.status, 200);
+    const body = (await me.json()) as { walletAddress: string; unallocatedBalance: string };
+    assert.equal(body.walletAddress, walletAddress);
+    assert.equal(body.unallocatedBalance, "0");
   } finally {
     closeDatabase(result);
   }

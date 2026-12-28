@@ -76,3 +76,48 @@ test("POST /me/provider/cash-out/:id/reconcile confirms a submitted transfer onc
     closeDatabase(result);
   }
 });
+
+test("the provider cash-out routes refuse a signed-in wallet with no provider profile", async () => {
+  const result = openTestDatabase();
+  try {
+    const wallet = Keypair.random().publicKey();
+    const app = createTestApp(result.db);
+    const headers = await authHeader(wallet);
+    for (const [method, path, body] of [
+      ["GET", "/me/provider/cash-out/balance", undefined],
+      ["GET", "/me/provider/cash-outs", undefined],
+      ["POST", "/me/provider/cash-out", { amount: "5000000" }],
+      ["POST", `/me/provider/cash-out/${randomUUID()}/submit`, { signedXdr: "AAAA" }],
+      ["GET", `/me/provider/cash-out/${randomUUID()}`, undefined],
+    ] as const) {
+      const response = await app.request(path, {
+        method,
+        headers: { ...headers, "idempotency-key": randomUUID() },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(response.status, 404, `${method} ${path}`);
+      const payload = (await response.json()) as { code: string };
+      assert.equal(payload.code, "NOT_A_PROVIDER", `${method} ${path}`);
+    }
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /me/provider/cash-out/:id/submit does not ask for a passkey assertion header", async () => {
+  const result = openTestDatabase();
+  try {
+    const provider = Keypair.random().publicKey();
+    await seedProviderProfile(result, { walletAddress: provider, isApproved: true });
+    const app = createTestApp(result.db);
+    const response = await app.request(`/me/provider/cash-out/${randomUUID()}/submit`, {
+      method: "POST",
+      headers: { ...(await authHeader(provider)), "idempotency-key": randomUUID() },
+      body: JSON.stringify({ signedXdr: "AAAA" }),
+    });
+    // No such cash-out: the request reaches the service instead of stopping at an assertion gate.
+    assert.equal(response.status, 404);
+  } finally {
+    closeDatabase(result);
+  }
+});

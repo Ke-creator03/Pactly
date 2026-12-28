@@ -66,6 +66,8 @@ import {
 } from "./auth.js";
 import { XdrMismatchError, type PaymentReconcileOutcome, type ReconcilePaymentDeps } from "./booking.js";
 import { NotAProviderError } from "./profile.js";
+import { insertFundLedgerSync } from "../db/fundLedger.js";
+import { getUnallocatedFunds } from "./unallocatedFunds.js";
 
 export class CashOutNotFoundError extends Error {
   constructor(message = "That cash-out could not be found.") {
@@ -195,6 +197,12 @@ function resolveCashOutClock(deps: CashOutDeps): Clock {
   return systemClock;
 }
 
+function stellarDecimalToUnits(decimal: string): bigint | undefined {
+  if (!/^\d+(\.\d+)?$/.test(decimal.trim())) return undefined;
+  const [whole = "0", fraction = ""] = decimal.trim().split(".");
+  return BigInt(whole) * 10_000_000n + BigInt(fraction.padEnd(7, "0").slice(0, 7));
+}
+
 function authDeps(deps: CashOutDeps): GetOrRefreshAnchorJwtDeps {
   return {
     clock: resolveCashOutClock(deps),
@@ -288,8 +296,16 @@ export async function getCashOutBalance(
   const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
   const readBalance = deps.readBalance ?? defaultReadBalance;
   const { balance, hasTrustline } = await readBalance(walletAddress, usdc.code, usdc.issuer);
+  const provider = await getProviderProfileByWallet(db, walletAddress);
+  const available = provider
+    ? balance
+    : (await getUnallocatedFunds(db, walletAddress, {
+        fetchImpl: deps.fetchImpl,
+        readBalance,
+        withdrawalMinimum: undefined,
+      })).unallocated;
   return {
-    balance,
+    balance: available,
     asset: usdc.code,
     hasTrustline,
     limits: await limitsView(deps.fetchImpl),
@@ -355,8 +371,15 @@ async function startCashOutAfterIdentity(
   deps: CashOutDeps,
 ): Promise<StartCashOutResult> {
   const clock = resolveCashOutClock(deps);
+  const amountUnits = BigInt(amount);
   const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl, clock });
   const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl });
+  if (limits.minAmount) {
+    const minimumUnits = stellarDecimalToUnits(limits.minAmount);
+    if (minimumUnits !== undefined && amountUnits < minimumUnits) {
+      throw new AmountOutOfRangeError(limits.minAmount, limits.maxAmount ?? "—", quote.fiat.currency);
+    }
+  }
   const fiatMinor = fiatToMinor(quote.fiat.amount);
   const minMinor = limits.minAmount ? fiatToMinor(limits.minAmount) : undefined;
   const maxMinor = limits.maxAmount ? fiatToMinor(limits.maxAmount) : undefined;
@@ -372,6 +395,18 @@ async function startCashOutAfterIdentity(
   const wallet = await readBalance(walletAddress, usdc.code, usdc.issuer);
   if (!wallet.hasTrustline || BigInt(wallet.balance) < BigInt(amount)) {
     throw new InsufficientBalanceError();
+  }
+  const provider = await getProviderProfileByWallet(db, walletAddress);
+  if (!provider) {
+    const unallocated = await getUnallocatedFunds(db, walletAddress, {
+      fetchImpl: deps.fetchImpl,
+      readBalance,
+      withdrawalMinimum: limits.minAmount,
+      now: nowSeconds,
+    });
+    if (BigInt(unallocated.unallocated) < amountUnits) {
+      throw new InsufficientBalanceError("That's more than the USDC available from ended holds.");
+    }
   }
 
   const opened = await openSep6Withdraw(
@@ -416,6 +451,16 @@ async function startCashOutAfterIdentity(
       createdAt: nowSeconds,
       updatedAt: nowSeconds,
     });
+    if (!provider) {
+      insertFundLedgerSync(tx, {
+        walletAddress,
+        kind: "withdrawal-reservation",
+        amount,
+        bookingId: null,
+        withdrawalId: id,
+        createdAt: nowSeconds,
+      });
+    }
     appendAuditEntrySync(tx, {
       actorWallet: walletAddress,
       role: "provider",

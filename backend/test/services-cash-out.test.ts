@@ -9,7 +9,18 @@ import assert from "node:assert/strict";
 import { Account, Asset, Keypair, Operation, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 
 import { config } from "../src/config.js";
-import { getCashOut, reconcileCashOutPayment, startCashOut, submitCashOut } from "../src/services/cashOut.js";
+import {
+  beginCashOutAnchorAuth,
+  completeCashOutAnchorAuth,
+  getCashOut,
+  getCashOutBalance,
+  listCashOuts,
+  pollCashOut,
+  reconcileCashOutPayment,
+  startCashOut,
+  submitCashOut,
+} from "../src/services/cashOut.js";
+import { NotAProviderError } from "../src/services/profile.js";
 import { PaymentConfirmingError, PaymentUnavailableError } from "../src/payments/errors.js";
 import { buildBalancePaymentTransaction } from "../src/payments/stellar.js";
 import { getCashOutById, insertCashOutSync } from "../src/db/cashOuts.js";
@@ -288,6 +299,35 @@ test("a transfer the network never saw is released after its time bounds pass", 
     const row = await getCashOutById(result.db, id);
     assert.equal(row?.paymentBuiltHash, null);
     assert.equal(row?.status, "failed");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("every provider cash-out entry point refuses a wallet with no provider profile", async () => {
+  const result = openTestDatabase();
+  try {
+    const wallet = Keypair.random().publicKey();
+    const now = Math.floor(Date.now() / 1000);
+    // A row under this wallet must not be enough: the provider profile is the gate.
+    const id = seedCashOut(result, { provider: wallet, treasury: Keypair.random().publicKey(), now });
+    const deps = {
+      now: () => now,
+      fetchImpl: async () => {
+        throw new Error("the anchor must not be reached for a non-provider");
+      },
+      readBalance: async () => {
+        throw new Error("the balance must not be read for a non-provider");
+      },
+    };
+    await assert.rejects(getCashOutBalance(result.db, wallet, deps), NotAProviderError);
+    await assert.rejects(beginCashOutAnchorAuth(result.db, wallet, deps), NotAProviderError);
+    await assert.rejects(completeCashOutAnchorAuth(result.db, wallet, "AAAA", deps), NotAProviderError);
+    await assert.rejects(startCashOut(result.db, wallet, "5000000", deps), NotAProviderError);
+    await assert.rejects(submitCashOut(result.db, wallet, id, "AAAA", deps), NotAProviderError);
+    await assert.rejects(pollCashOut(result.db, wallet, id, deps), NotAProviderError);
+    await assert.rejects(getCashOut(result.db, wallet, id, deps), NotAProviderError);
+    await assert.rejects(listCashOuts(result.db, wallet), NotAProviderError);
   } finally {
     closeDatabase(result);
   }

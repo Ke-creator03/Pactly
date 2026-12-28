@@ -243,7 +243,9 @@ test("balance payments, cash, cash-outs and released holds are recorded", async 
         ["hold.declined", "provider", declined.bookingId],
       ],
     );
-    assert.equal(await getBookingById(result.db, cancelled.bookingId), undefined);
+    const cancelledBooking = await getBookingById(result.db, cancelled.bookingId);
+    assert.ok(cancelledBooking, "the declined hold's row is retained for unallocated-funds tracking");
+    assert.ok(cancelledBooking!.declinedAt !== null);
     assert.equal((await listAuditTrailForBooking(result.db, cancelled.bookingId)).length, 1, "the entry outlives the hold");
   } finally {
     closeDatabase(result);
