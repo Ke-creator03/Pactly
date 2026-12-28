@@ -1306,17 +1306,26 @@ export function createApp(dependencies: AppDependencies): App {
     if (!user.funded || !user.usdcTrustline) {
       ensureAccountReadyInBackground(db, walletAddress, accountReadyDeps);
     }
+    // The anchor or Horizon being unreachable must not take the account
+    // page down with it: report nothing available rather than a 500.
     const unallocated = await getUnallocatedFunds(db, walletAddress, {
-      fetchImpl: cashOutDeps.fetchImpl,
-      readBalance: cashOutDeps.readBalance,
-    });
+      fetchImpl: resolvedCashOutDeps.fetchImpl,
+      readBalance: resolvedCashOutDeps.readBalance,
+    }).catch(() => ({
+      balance: "0",
+      unallocated: "0",
+      unallocatedBalance: "0",
+      asset: "USDC",
+      hasTrustline: false,
+      belowWithdrawalMinimum: false,
+    }));
     return c.json({
       walletAddress: user.walletAddress,
       displayName: user.displayName,
       funded: user.funded,
       usdcTrustline: user.usdcTrustline,
       unallocatedBalance: unallocated.unallocated,
-      unallocated: unallocated,
+      unallocated,
     });
   });
 
@@ -1329,7 +1338,7 @@ export function createApp(dependencies: AppDependencies): App {
       return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
     }
     try {
-      return c.json(await startCashOut(db, c.get("walletAddress"), amount, cashOutDeps));
+      return c.json(await startCashOut(db, c.get("walletAddress"), amount, resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -1347,7 +1356,7 @@ export function createApp(dependencies: AppDependencies): App {
       return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
     }
     try {
-      return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, cashOutDeps));
+      return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, resolvedCashOutDeps));
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -3553,10 +3562,6 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     if (!signedXdr) {
       return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
-    }
-    const assertion = await verifyMoneyAssertionToken(c.req.header(ASSERTION_HEADER) ?? "").catch(() => null);
-    if (assertion?.walletAddress !== c.get("walletAddress")) {
-      return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
     }
     try {
       return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, resolvedCashOutDeps));

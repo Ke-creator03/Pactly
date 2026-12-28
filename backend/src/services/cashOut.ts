@@ -285,6 +285,7 @@ export async function getCashOutBalance(
   walletAddress: string,
   deps: CashOutDeps = {},
 ): Promise<CashOutBalanceView> {
+  await requireProvider(db, walletAddress);
   const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
   const readBalance = deps.readBalance ?? defaultReadBalance;
   const { balance, hasTrustline } = await readBalance(walletAddress, usdc.code, usdc.issuer);
@@ -308,6 +309,7 @@ export async function getCashOutBalance(
  * the booking deposit uses -- provider-only, and never mixed with Pactly's
  * own JWT cache. */
 export async function beginCashOutAnchorAuth(db: Db, walletAddress: string, deps: CashOutDeps = {}) {
+  await requireProvider(db, walletAddress);
   return beginAnchorSep10(db, walletAddress, authDeps(deps));
 }
 
@@ -317,6 +319,7 @@ export async function completeCashOutAnchorAuth(
   signedXdr: string,
   deps: CashOutDeps = {},
 ): Promise<void> {
+  await requireProvider(db, walletAddress);
   await completeAnchorSep10(db, walletAddress, signedXdr, authDeps(deps));
 }
 
@@ -546,6 +549,7 @@ export async function submitCashOut(
   signedXdr: string,
   deps: CashOutDeps = {},
 ): Promise<CashOutView> {
+  await requireProvider(db, walletAddress);
   const row = await getCashOutForProvider(db, id, walletAddress);
   if (!row) {
     throw new CashOutNotFoundError();
@@ -696,6 +700,7 @@ export async function pollCashOut(
   id: string,
   deps: CashOutDeps = {},
 ): Promise<CashOutView> {
+  await requireProvider(db, walletAddress);
   const row = await getCashOutForProvider(db, id, walletAddress);
   if (!row) {
     throw new CashOutNotFoundError();
@@ -744,6 +749,7 @@ export async function getCashOut(
   id: string,
   deps: CashOutDeps = {},
 ): Promise<CashOutView> {
+  await requireProvider(db, walletAddress);
   const row = await getCashOutForProvider(db, id, walletAddress);
   if (!row) {
     throw new CashOutNotFoundError();
@@ -752,6 +758,7 @@ export async function getCashOut(
 }
 
 export async function listCashOuts(db: Db, walletAddress: string): Promise<CashOutView[]> {
+  await requireProvider(db, walletAddress);
   const rows = await listCashOutsForProvider(db, walletAddress);
   const now = Math.floor(Date.now() / 1000);
   return rows.map((row) => toView(row, { now }));

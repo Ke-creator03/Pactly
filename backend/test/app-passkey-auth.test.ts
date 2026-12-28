@@ -351,3 +351,32 @@ test("POST /me/sign refuses a transaction outside the signing policy with 403 an
     closeDatabase(result);
   }
 });
+
+test("GET /me/account still answers when the anchor cannot be reached", async () => {
+  const result = openTestDatabase();
+  try {
+    const app = createTestApp(result.db, {
+      accountReadyDeps: {
+        fetchImpl: async () => {
+          throw new Error("friendbot offline in this test");
+        },
+      },
+      cashOutDeps: {
+        fetchImpl: async () => {
+          throw new Error("anchor offline in this test");
+        },
+        readBalance: async () => {
+          throw new Error("horizon offline in this test");
+        },
+      },
+    });
+    const { token, walletAddress } = await registerWithPasskey(app, "Ada");
+    const me = await app.request("/me/account", { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(me.status, 200);
+    const body = (await me.json()) as { walletAddress: string; unallocatedBalance: string };
+    assert.equal(body.walletAddress, walletAddress);
+    assert.equal(body.unallocatedBalance, "0");
+  } finally {
+    closeDatabase(result);
+  }
+});

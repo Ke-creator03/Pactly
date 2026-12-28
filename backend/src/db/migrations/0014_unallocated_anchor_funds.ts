@@ -25,7 +25,7 @@ export function ensureUnallocatedFundsIndexes(sqlite: Database): void {
 }
 
 export const migration: Migration = {
-  version: 13,
+  version: 14,
   up(sqlite: Database): void {
     if (!hasColumn(sqlite, "bookings", "hold_transfer_completed")) {
       sqlite.exec(`ALTER TABLE bookings ADD COLUMN hold_transfer_completed INTEGER NOT NULL DEFAULT 0`);
