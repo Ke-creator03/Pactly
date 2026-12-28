@@ -73,6 +73,9 @@ export interface RunnerDependencies {
   reconcilerIntervalMs?: number;
   /** Registry interval override. Omitted means the registry default. */
   holdExpiryIntervalMs?: number;
+  /** Overrides the purge job interval (issue #266). Omitted means the
+   * registry default. */
+  purgeIntervalMs?: number;
   anchorPollIntervalMs?: number;
   anchorFetch: AnchorFetchLike | undefined;
   ttlKeeperIntervalMs?: number;
@@ -201,6 +204,7 @@ function resolveRegistryJobs(dependencies: RunnerDependencies): JobDefinition[] 
       ...(dependencies.ttlKeeperIntervalMs !== undefined ? { ttlKeeperIntervalMs: dependencies.ttlKeeperIntervalMs } : {}),
       ttlKeeperEnabled: dependencies.ttlKeeperEnabled,
       runTtlKeeper: dependencies.runTtlKeeper,
+      ...(dependencies.purgeIntervalMs !== undefined ? { purgeIntervalMs: dependencies.purgeIntervalMs } : {}),
       ...(dependencies.bookingId !== undefined ? { bookingId: dependencies.bookingId } : {}),
       ...(dependencies.skipReconcile !== undefined ? { skipReconcile: dependencies.skipReconcile } : {}),
       ...(dependencies.eventWorkerIntervalMs !== undefined ? { eventWorkerIntervalMs: dependencies.eventWorkerIntervalMs } : {}),

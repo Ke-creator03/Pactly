@@ -108,6 +108,9 @@ export function makeBookingView(overrides: Partial<BookingView> = {}): BookingVi
     id: "b1",
     escrowState: "locked",
     lifecycle: { contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", action: "funded" },
+    resolution: null,
+    chainStateUnconfirmed: false,
+    conflictedAt: null,
     pendingAction: null,
     holdExpiresAt: now + 600,
     holdReleasedReason: null,
@@ -123,14 +126,41 @@ export function makeBookingView(overrides: Partial<BookingView> = {}): BookingVi
     serverTime: now,
     lastReconciledAt: now,
     provider: { id: "p1", displayName: "Kadıköy Berber", title: "Cut and beard" },
+    balanceState: "unpaid",
     balancePaymentTxHash: null,
     intakeAnswers: [],
     anchorTransactionId: null,
     note: null,
     lateNote: null,
     receivingAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    resume: {
+      step: "locked",
+      deadlines: { holdExpiresAt: now + 600 },
+      nextStepLabel: "Deposit locked",
+    },
     ...overrides,
   };
+}
+
+/** The same booking before the deposit locks: an unlocked hold with no
+ * escrow yet (issue #269's resume descriptor says so too). The booking
+ * page's lock-flow machine confirms as soon as a poll reads `locked`,
+ * so flow tests start here and switch to {@link makeBookingView} once
+ * the fund submission lands. */
+export function makeHeldBookingView(overrides: Partial<BookingView> = {}): BookingView {
+  return makeBookingView({
+    escrowState: null,
+    lifecycle: {},
+    contractId: null,
+    deploySubmitted: false,
+    contractHistory: [],
+    resume: {
+      step: "awaiting-payment",
+      deadlines: {},
+      nextStepLabel: "Finish paying your deposit",
+    },
+    ...overrides,
+  });
 }
 
 export function makeClientBookingListItem(overrides: Partial<MyBookingsResponse["bookings"][number]> = {}) {

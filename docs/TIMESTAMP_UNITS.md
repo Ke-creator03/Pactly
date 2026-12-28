@@ -29,6 +29,8 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `bookings` | `hold_expires_at` | `holdExpiresAt` | **epoch seconds** | Slot hold expiry (`nowSeconds + 600`; expired when `<= now`) |
 | `bookings` | `hold_released_at` | `holdReleasedAt` | **epoch seconds** | Early release instant (e.g. shop closed date) |
 | `bookings` | `deploy_submitted_at` | `deploySubmittedAt` | **epoch seconds** | When the signed deploy transaction was relayed |
+| `bookings` | `fund_submitted_at` | `fundSubmittedAt` | **epoch seconds** | When the signed fund transaction was relayed |
+| `bookings` | `final_state_at` | `finalStateAt` | **epoch seconds** | When the booking first reached a terminal escrow state (`released`/`refunded`) |
 | `bookings` | `escrow_complete_submitted_at` | `escrowCompleteSubmittedAt` | **epoch seconds** | When the signed complete transaction was relayed |
 | `bookings` | `escrow_approve_submitted_at` | `escrowApproveSubmittedAt` | **epoch seconds** | When the signed approve transaction was relayed |
 | `bookings` | `escrow_release_submitted_at` | `escrowReleaseSubmittedAt` | **epoch seconds** | When the signed release transaction was relayed |
@@ -97,6 +99,12 @@ Existing stored rows are intentionally unchanged; this inventory records the exa
 | `saved_shops` | `created_at` | `createdAt` | **epoch seconds** | When the client saved the shop |
 | `shop_reports` | `created_at` | `createdAt` | **epoch seconds** | When the client reported the shop |
 | `waitlist_entries` | `created_at` | `createdAt` | **epoch seconds** | When the client joined the waitlist |
+| `waitlist_entries` | `offer_expires_at` | `offerExpiresAt` | **epoch seconds** | When the current waitlist offer lapses |
+| `waitlist_events` | `slot_starts_at` | `slotStartsAt` | **epoch seconds** | Start instant of the offered slot |
+| `waitlist_events` | `offer_expires_at` | `offerExpiresAt` | **epoch seconds** | When the offered slot's first claim lapses |
+| `waitlist_events` | `created_at` | `createdAt` | **epoch seconds** | When the waitlist offer event was recorded |
+| `purge_summaries` | `run_at` | `runAt` | **epoch ms** | When the scheduled retention purge ran |
+| `purge_summaries` | `cutoff_at` | `cutoffAt` | **epoch ms** | Retention/expiry eligibility cutoff used by the purge run |
 | `escrow_contract_deployments` | `deployed_at` | `deployedAt` | **epoch seconds** | When the deployed escrow contract id was recorded |
 | `stream_events` | `created_at` | `createdAt` | **epoch ms** | When the SSE stream event row was recorded |
 | `notifications` | `next_attempt_at` | `nextAttemptAt` | **epoch ms** | Earliest instant the notification worker may deliver this row |

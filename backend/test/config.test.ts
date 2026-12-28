@@ -472,6 +472,71 @@ test("serverless cold starts never seed on read-only requests or silently in pro
   assert.deepEqual(JSON.parse(prodProviders.body).providers, []);
 });
 
+test("issue #267: starts in production without a field-encryption key, warning loudly", async () => {
+  const port = await freePort();
+  const env = {
+    ...baseEnv(port),
+    DATABASE_PATH: join(mkdtempSync(join(tmpdir(), "pactly-boot-267-")), "pactly.db"),
+    NODE_ENV: "production",
+  };
+  const child = startBackend(env);
+  let stderr = "";
+  let stdout = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  child.stdout.on("data", (chunk) => (stdout += chunk));
+  const exited = new Promise<number | null>((done) => child.on("exit", done));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      (async () => {
+        while (!stdout.includes("listening")) {
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        return "listening" as const;
+      })(),
+      exited.then(() => "exited" as const),
+      new Promise<"timeout">((done) => {
+        timer = setTimeout(() => done("timeout"), 15_000);
+      }),
+    ]);
+    assert.equal(outcome, "listening", `backend did not start; stderr: ${stderr}`);
+    assert.match(stderr + stdout, /WARNING: FIELD_ENCRYPTION_KEYS/);
+    assert.match(stderr + stdout, /field encryption is DISABLED/);
+    const response = await fetch(`http://localhost:${port}/health`);
+    assert.equal(response.status, 200);
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+    await exited;
+  }
+});
+
+test("issue #267: refuses to start with a malformed field-encryption key", async () => {
+  const env = { ...baseEnv(await freePort()), NODE_ENV: "production", FIELD_ENCRYPTION_KEYS: "not-a-versioned-key" };
+  const child = startBackend(env);
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise<number | null>((done) => child.on("exit", done));
+  assert.equal(code, 1);
+  assert.match(stderr, /FIELD_ENCRYPTION_KEYS/);
+});
+
+test("issue #267: refuses a field-encryption key shared with the custodial key", async () => {
+  const shared = "shared-encryption-material-0123456789abcdef";
+  const env = {
+    ...baseEnv(await freePort()),
+    FIELD_ENCRYPTION_KEY: shared,
+    PACTLY_CUSTODIAL_ENCRYPTION_KEY: shared,
+  };
+  const child = startBackend(env);
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise<number | null>((done) => child.on("exit", done));
+  assert.equal(code, 1);
+  assert.match(stderr, /FIELD_ENCRYPTION_KEYS must not reuse/);
+  assert.ok(!stderr.includes(shared), "the key material itself is never logged");
+});
+
 /** Loads `config.ts` in its own process and prints the origins it allows. */
 async function allowedOrigins(overrides: NodeJS.ProcessEnv): Promise<{ code: number | null; origins: string[]; stderr: string }> {
   const module = new URL("../src/config.ts", import.meta.url).href;

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { parseFieldEncryptionKeys } from "./db/fieldCrypto.js";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -169,6 +170,17 @@ function makeReaders(env: EnvMap, warn: (message: string) => void) {
     return value;
   }
 
+  /** An optional non-negative integer (retention days may be 0 = clear as
+   * soon as the booking is final), falling back to `fallback`. */
+  function optionalNonNegativeInt(name: string, fallback: number): number {
+    const raw = optional(name, String(fallback));
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new ConfigError(`Environment variable ${name} must be a non-negative integer, got "${raw}"`);
+    }
+    return value;
+  }
+
   /** An optional `true`/`false`, falling back to `fallback`. */
   function optionalBoolean(name: string, fallback: boolean): boolean {
     const raw = optional(name, String(fallback)).toLowerCase();
@@ -216,6 +228,7 @@ function makeReaders(env: EnvMap, warn: (message: string) => void) {
     optionalList,
     allowedOrigins,
     optionalPositiveInt,
+    optionalNonNegativeInt,
     optionalBoolean,
     optionalPath,
     databasePath,
@@ -320,6 +333,27 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Issue #267: whether a real field-encryption key is configured
+   * (`FIELD_ENCRYPTION_KEYS` / `FIELD_ENCRYPTION_KEY`). The key material
+   * itself is read by `db/fieldCrypto.ts` (the db layer never imports
+   * config); config's job is to warn loudly outside local development
+   * when it is missing (encryption then runs disabled), and to refuse a
+   * malformed key or one shared with the custodial account-key
+   * encryption. */
+  fieldEncryptionKeyConfigured: boolean;
+  /** Issue #266: days after a booking reaches a final state before each
+   * personal-data field is cleared by the purge job (`jobs/purge.ts`). */
+  retentionDays: {
+    clientEmail: number;
+    bookingNote: number;
+    lateNote: number;
+    intakeAnswers: number;
+    bankDetails: number;
+  };
+  /** Issue #266: hours past expiry an auth row (challenge nonce, WebAuthn
+   * challenge, anchor JWT) is kept before the purge removes it. The nonce
+   * floor is enforced in the purge itself, whatever this says. */
+  purgeSafetyMarginHours: number;
   /** Outbound HTTP defaults (`http/outbound.ts`): default and maximum per-call
    * timeouts, the streaming response body cap, and the manual redirect limit. */
   outboundRequestTimeoutMs: number;
@@ -412,6 +446,65 @@ export function formatStartupSummary(cfg: Config): string {
   );
 }
 
+/** Issue #267 startup check: a malformed field-encryption key, or one
+ * identical to the custodial one, is refused everywhere -- the two
+ * encryptions must not share key material. A missing key outside local
+ * development (Vercel, `NODE_ENV=production`, or `PACTLY_ENV=production`)
+ * does NOT refuse startup (maintainer decision on PR #344, so existing
+ * deployments keep starting): it logs a loud warning and field encryption
+ * runs disabled (plaintext passthrough, as before #267) until a key is
+ * configured. Local dev and tests fall back to the derived dev key in
+ * `db/fieldCrypto.ts`, the same discipline as `custodialEncryptionKey`
+ * above. */
+function fieldEncryptionKeyConfigured(
+  env: EnvMap,
+  optional: (name: string, fallback: string) => string,
+  warn: (message: string) => void,
+  isProd: boolean,
+  custodialEncryptionKey: string,
+): boolean {
+  const keysRaw = optional("FIELD_ENCRYPTION_KEYS", "");
+  const singleRaw = optional("FIELD_ENCRYPTION_KEY", "");
+  const materials: string[] = [];
+  if (keysRaw) {
+    try {
+      materials.push(...parseFieldEncryptionKeys(keysRaw).values());
+    } catch (error) {
+      throw new ConfigError(error instanceof Error ? error.message : "FIELD_ENCRYPTION_KEYS is malformed.");
+    }
+  }
+  if (singleRaw) {
+    if (singleRaw.length < 32) {
+      throw new ConfigError("Environment variable FIELD_ENCRYPTION_KEY must be at least 32 characters long");
+    }
+    materials.push(singleRaw);
+  }
+  const currentRaw = optional("FIELD_ENCRYPTION_CURRENT_VERSION", "");
+  if (currentRaw) {
+    const current = Number(currentRaw);
+    if (!Number.isInteger(current) || current < 1) {
+      throw new ConfigError("Environment variable FIELD_ENCRYPTION_CURRENT_VERSION must be a positive integer");
+    }
+    if (keysRaw && !parseFieldEncryptionKeys(keysRaw).has(current)) {
+      throw new ConfigError(`FIELD_ENCRYPTION_CURRENT_VERSION ${current} has no key in FIELD_ENCRYPTION_KEYS`);
+    }
+  }
+  if (custodialEncryptionKey && materials.includes(custodialEncryptionKey)) {
+    throw new ConfigError(
+      "FIELD_ENCRYPTION_KEYS must not reuse PACTLY_CUSTODIAL_ENCRYPTION_KEY; field encryption uses its own key",
+    );
+  }
+  const configured = materials.length > 0;
+  if (!configured && (env.VERCEL === "1" || env.NODE_ENV === "production" || isProd)) {
+    warn(
+      "[config] WARNING: FIELD_ENCRYPTION_KEYS (or FIELD_ENCRYPTION_KEY) is not set -- " +
+        "field encryption is DISABLED and personal fields (client email, notes, bank details, " +
+        "anchor tokens) will be stored as plaintext. Set FIELD_ENCRYPTION_KEYS to enable it.",
+    );
+  }
+  return configured;
+}
+
 /** Validates production-only deployment invariants so a misconfigured
  * production process fails fast naming the offending variable instead of
  * quietly running with local-development defaults (issue #330). */
@@ -486,6 +579,7 @@ export function loadConfigFromEnv(
     optionalList,
     allowedOrigins,
     optionalPositiveInt,
+    optionalNonNegativeInt,
     optionalBoolean,
     optionalPath,
     databasePath,
@@ -502,6 +596,7 @@ export function loadConfigFromEnv(
   const passkeyRpId = optional("PACTLY_RP_ID", isProd ? "" : "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", isProd ? "" : "http://localhost:5173");
   const dbPath = databasePath("DATABASE_PATH");
+  const custodialEncryptionKey = optional("PACTLY_CUSTODIAL_ENCRYPTION_KEY", "");
   const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
   const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
     ? "https://horizon.stellar.org"
@@ -532,7 +627,7 @@ export function loadConfigFromEnv(
     trustlessWorkPlatformId: declared("TRUSTLESS_WORK_PLATFORM_ID"),
     trustlessWorkPlatformAddress: declared("TRUSTLESS_WORK_PLATFORM_ADDRESS"),
     databasePath: dbPath.resolved,
-    custodialEncryptionKey: optional("PACTLY_CUSTODIAL_ENCRYPTION_KEY", ""),
+    custodialEncryptionKey,
     friendbotUrl: optional("FRIENDBOT_URL", isProd ? "" : "https://friendbot.stellar.org"),
     passkeyRpId,
     passkeyRpOrigins,
@@ -552,6 +647,15 @@ export function loadConfigFromEnv(
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", env.VERCEL === "1"),
+    fieldEncryptionKeyConfigured: fieldEncryptionKeyConfigured(env, optional, warn, isProd, custodialEncryptionKey),
+    retentionDays: {
+      clientEmail: optionalNonNegativeInt("PACTLY_RETENTION_CLIENT_EMAIL_DAYS", 90),
+      bookingNote: optionalNonNegativeInt("PACTLY_RETENTION_BOOKING_NOTE_DAYS", 90),
+      lateNote: optionalNonNegativeInt("PACTLY_RETENTION_LATE_NOTE_DAYS", 30),
+      intakeAnswers: optionalNonNegativeInt("PACTLY_RETENTION_INTAKE_ANSWERS_DAYS", 90),
+      bankDetails: optionalNonNegativeInt("PACTLY_RETENTION_BANK_DETAILS_DAYS", 30),
+    },
+    purgeSafetyMarginHours: optionalPositiveInt("PACTLY_PURGE_SAFETY_MARGIN_HOURS", 24),
     outboundRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_TIMEOUT_MS", 10_000),
     outboundMaxRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_MAX_TIMEOUT_MS", 60_000),
     outboundMaxResponseBytes: optionalPositiveInt("PACTLY_OUTBOUND_MAX_RESPONSE_BYTES", 2_000_000),
