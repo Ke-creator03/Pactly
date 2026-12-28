@@ -35,7 +35,7 @@ import { migration as shopEmbedOriginsMigration } from "./0009_shop_embed_origin
 import { migration as cacheEntriesMigration } from "./0010_cache_entries.js";
 import { migration as splitResolutionMigration, ANOMALY_INDEXES, ensureAnomalyIndexes } from "./0011_split_resolution_dispute_confirmation_anomalies.js";
 import { migration as bookingSeriesMigration } from "./0012_booking_series.js";
-import { migration as unallocatedAnchorFundsMigration, UNALLOCATED_FUNDS_INDEXES, ensureUnallocatedFundsIndexes } from "./0013_unallocated_anchor_funds.js";
+import { migration as waitlistPurgeFieldEncryptionMigration } from "./0013_waitlist_purge_field_encryption.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -67,7 +67,7 @@ export const MIGRATIONS: readonly Migration[] = [
   cacheEntriesMigration,
   splitResolutionMigration,
   bookingSeriesMigration,
-  unallocatedAnchorFundsMigration,
+  waitlistPurgeFieldEncryptionMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 

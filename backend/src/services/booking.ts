@@ -85,6 +85,9 @@ import {
   declineBookingHoldSync,
   markProviderReminderShown,
   setClientReminderSilenced,
+    recordFundSubmission,
+  releaseLapsedHoldsSync,
+  MAX_PENDING_HOLDS_PER_WALLET,
   recordDeploySubmissionSync,
   recordProviderCancellationCountedSync,
   setEscrowActionSubmittedAtSync,
@@ -156,8 +159,14 @@ import { getProviderProfileById, getProviderProfileByWallet } from "../db/provid
 import { getReviewByBookingId, getReviewsForBookings, toReviewView, type ReviewView } from "../db/reviews.js";
 import { computeDepositAmount, NotAProviderError, ProviderNotFoundError } from "./profile.js";
 import { computeSuggestedOutcome } from "./disputePolicy.js";
-import { readClientUsdcHoldings, type ClientUsdcHoldings, type UsdcTrustlineDeps } from "../anchor/trustline.js";
+import { readClientUsdcHoldings, requireUsdcTrustline, type ClientUsdcHoldings, type UsdcTrustlineDeps } from "../anchor/trustline.js";
 import { FIAT_AMOUNT_DECIMALS, USDC_AMOUNT_DECIMALS, validatedDecimalAmount } from "../anchor/sep6-deposit.js";
+import {
+  claimWaitlistOfferSync,
+  expireWaitlistOffersSync,
+  liveWaitlistOfferForSlotSync,
+  matchWaitlistForFreedSlotSync,
+} from "./waitlist.js";
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
 import { UsdcTrustlineMissingError } from "../anchor/errors.js";
 import {
@@ -465,8 +474,6 @@ function dayRange(startsAt: number, tzOffsetMinutes = 0): { start: number; end: 
  * check this function's own single atomic insert statement decides, never
  * a separate read this function does first.
  */
-export const MAX_PENDING_HOLDS_PER_WALLET = 3;
-
 export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps = {}): Promise<HoldSlotResult> {
   const now = deps.now ?? Math.floor(Date.now() / 1000);
   const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
@@ -561,6 +568,7 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
     }
   }
   if (existing) {
+    claimWaitlistOfferSync(db, slot.id, input.clientWalletAddress);
     if (input.clientEmail !== undefined) {
       await updateClientEmail(db, existing.id, input.clientEmail);
     }
@@ -603,6 +611,25 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
         isExpiredHold: true,
       };
     }
+  }
+
+  // Issue #265: a slot under a live waitlist offer is reserved for the
+  // matched client's first claim. Checking here (after retiring lapsed
+  // offers and passing them on) gives the same SLOT_TAKEN answer as a
+  // held slot; the atomic insert re-checks it in SQL for the race.
+  const liveOffer = liveWaitlistOfferForSlotSync(db, profile.id, slot.id, slot.startsAt, now);
+  if (liveOffer && liveOffer.clientWalletAddress !== input.clientWalletAddress) {
+    const { start, end } = dayRange(input.slotStartsAt, input.tzOffsetMinutes);
+    const sameDaySlots = await listOfferedSlotsInRange(
+      db,
+      profile.id,
+      start,
+      end,
+      profile.sessionLengthMinutes,
+      profile.bufferMinutes,
+      now,
+    );
+    throw new SlotTakenError(sameDaySlots.filter((startsAt) => startsAt !== input.slotStartsAt));
   }
 
   // Review follow-up: cap pending (unlocked) holds per wallet so one wallet
@@ -664,6 +691,8 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
     throw new SlotTakenError(sameDaySlots.filter((startsAt) => startsAt !== input.slotStartsAt));
   }
 
+  // Issue #265: holding the offered slot claims the offer.
+  claimWaitlistOfferSync(db, slot.id, input.clientWalletAddress);
   db.transaction((tx) => {
     scheduleHoldExpiringSync(tx, bookingId, holdExpiresAt, now);
   });
@@ -1591,6 +1620,22 @@ export async function declineHold(
     throw new BookingEscrowStateError(
       `Booking "${bookingId}" must be an unlocked hold to decline it (escrowState is "${booking.escrowState}")`,
     );
+  }
+  // Issue #265: the freed slot is offered to the waitlist first.
+  if (booking.slotId) {
+    const slot = await getSlotById(db, booking.slotId);
+    if (slot) {
+      matchWaitlistForFreedSlotSync(
+        db,
+        {
+          providerProfileId: booking.providerProfileId,
+          slotId: slot.id,
+          slotStartsAt: slot.startsAt,
+          excludeWalletAddress: booking.clientWalletAddress,
+        },
+        now,
+      );
+    }
   }
   // declineBookingHold itself already emits the stream event and cancels
   // pending notifications.
@@ -3789,7 +3834,8 @@ export async function cancelHold(
   if (booking.holdExpiresAt !== null && booking.holdExpiresAt < now) {
     throw new BookingHoldExpiredError();
   }
-  const removed = auditedTransaction(db, (tx) => {
+  const slot = booking.slotId ? await getSlotById(db, booking.slotId) : undefined;
+    const removed = auditedTransaction(db, (tx) => {
     const deleted = deleteUnlockedHoldSync(tx, bookingId, walletAddress, now);
     if (deleted) auditBookingStep(tx, bookingId, { wallet: walletAddress, role: "client" }, "hold.cancelled");
     return deleted;
@@ -3797,6 +3843,19 @@ export async function cancelHold(
   if (!removed) {
     // The booking changed between the read above and the delete.
     throw new BookingEscrowStateError("This booking changed while cancelling. Reload and try again.");
+  }
+  // Issue #265: the freed slot is offered to the waitlist first.
+  if (slot) {
+    matchWaitlistForFreedSlotSync(
+      db,
+      {
+        providerProfileId: booking.providerProfileId,
+        slotId: slot.id,
+        slotStartsAt: slot.startsAt,
+        excludeWalletAddress: walletAddress,
+      },
+      now,
+    );
   }
   db.transaction((tx) => cancelBookingNotificationsSync(tx, bookingId));
   publishStreamEventSync(db, bookingId, "hold_released", { holdState: "cancelled" });
@@ -4522,6 +4581,11 @@ export async function submitSignedTransaction(
 
   const result = await adapter.submit(signedXdr);
 
+  if (match.kind === "fund") {
+    // Issue #265: a relayed fund transaction is unconfirmed until the
+    // reconciler locks the booking; hold expiry must not release meanwhile.
+    await recordFundSubmission(db, bookingId, now);
+  }
   auditedTransaction(db, (tx) => {
     if (match.kind === "deploy" && booking.escrowContractId && booking.escrowDeployTxHash) {
       recordDeploySubmissionSync(tx, bookingId, booking.escrowContractId, booking.escrowDeployTxHash, now + HOLD_DURATION_SECONDS, now);
@@ -4542,10 +4606,10 @@ export async function submitSignedTransaction(
 }
 
 /**
- * Story 3.4's hold-expiry runner tick: a read-only sweep that logs two
- * kinds of double-sale risk (never writes anything; the actual freeing of
- * a slot happens implicitly, at the next `holdSlot` call's own atomic
- * insert):
+ * Story 3.4's hold-expiry runner tick, extended by issue #265: first it
+ * records each lapsed hold's release and runs the waitlist follow-ups
+ * from that event (see the body), then it logs two kinds of double-sale
+ * risk:
  *
  * 1. The spec's own Design Notes case: an expired hold whose deploy is
  *    still in flight (`escrowContractId` set, `escrowState` still `null`)
@@ -4565,6 +4629,27 @@ const PENDING_DISPUTE_TIMEOUT_SECONDS = 30 * 60;
 
 export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = (message) => logger.warn(message)): number {
   const startedAt = Date.now();
+  // Issue #265: record each lapsed hold's release (exactly once, in a
+  // transaction; submitted-but-unconfirmed deploy/fund holds are exempt),
+  // then run the follow-ups from that release event: offer each freed
+  // slot to the waitlist, and pass on any lapsed waitlist offers.
+  const released = releaseLapsedHoldsSync(db, now);
+  for (const hold of released) {
+    if (hold.slotId && hold.slotStartsAt !== null) {
+      matchWaitlistForFreedSlotSync(
+        db,
+        {
+          providerProfileId: hold.providerProfileId,
+          slotId: hold.slotId,
+          slotStartsAt: hold.slotStartsAt,
+          excludeWalletAddress: hold.clientWalletAddress,
+        },
+        now,
+      );
+    }
+  }
+  expireWaitlistOffersSync(db, now);
+
   const totalBacklog = countPotentialDoubleSales(db, now) + countUnloggedConflictingSlotBookings(db, now);
   // Issue #347: a series hold expires as one unit -- mark the series expired
   // and release every still-unexpired occurrence slot together.

@@ -13,6 +13,7 @@ import {
   FUTURE_SLOT,
   makeAdminDisputesResponse,
   makeBookingView,
+  makeHeldBookingView,
   makeHold,
   makeLocalDeposit,
   makeProviderProfile,
@@ -32,12 +33,16 @@ afterEach(() => {
 });
 
 function setupBookingApi() {
+  // The booking reads as an unlocked hold until both submissions
+  // (deploy, then fund) have landed, then as locked -- the order the
+  // real backend reports, and the one the lock-flow machine expects.
+  let submissions = 0;
   const api = createFakeApi()
     .on("GET", "/providers/p1", () => ({ body: makeProviderProfile() }))
     .on("GET", "/quote", () => ({ body: makeQuote() }))
     .on("GET", "/rate", () => ({ body: makeRate() }))
     .on("POST", "/bookings/hold", () => ({ body: makeHold() }))
-    .on("GET", "/bookings/b1", () => ({ body: makeBookingView() }))
+    .on("GET", "/bookings/b1", () => ({ body: submissions >= 2 ? makeBookingView() : makeHeldBookingView() }))
     .on("POST", "/bookings/b1/anchor/challenge", () => ({ body: { authenticated: true } }))
     .on("POST", "/bookings/b1/deposit/local", () => ({ body: makeLocalDeposit({ status: "received" }) }))
     .on("POST", "/bookings/b1/lock", () => ({
@@ -49,7 +54,10 @@ function setupBookingApi() {
       },
     }))
     .on("POST", "/bookings/b1/fund", () => ({ body: { unsignedXdr: "xdr-fund" } }))
-    .on("POST", "/bookings/b1/submit", () => ({ body: { txHash: "submit-hash" } }));
+    .on("POST", "/bookings/b1/submit", () => {
+      submissions += 1;
+      return { body: { txHash: "submit-hash" } };
+    });
   const restore = api.install();
   cleanups.push(restore);
   return api;
@@ -89,7 +97,8 @@ test("flow: taking a hold and locking a deposit reaches locked and announces eac
     assert.equal(wallet.calls.signXdr.length, 2);
     assert.equal(wallet.calls.assertMoneyAction.length, 1);
   });
-  await waitFor(() => assert.ok(politeText().includes("Locked")));
+  // The booking poll (2s) is what confirms the lock on chain.
+  await waitFor(() => assert.ok(politeText().includes("Locked")), { timeout: 5000 });
 });
 
 test("flow: a cancelled passkey prompt leaves the slot held and reports nothing changed", async () => {
