@@ -21,6 +21,7 @@ type FundResponse = T.FundResponse;
 type HoldSlotResponse = T.HoldSlotResponse;
 type LockResponse = T.LockResponse;
 type MyBookingsResponse = T.MyBookingsResponse;
+type AccountResponse = T.AccountResponse;
 type MyEventsResponse = T.MyEventsResponse;
 type OpenDisputeResponse = T.OpenDisputeResponse;
 type ProofResponse = T.ProofResponse;
@@ -239,6 +240,17 @@ export function useBooking(bookingId: string | undefined, session: Session | und
 // 3.6/3.7), so both lists are plain queries -- no mutation, no
 // `queryClient.setQueryData` to keep in sync with anything.
 // ---------------------------------------------------------------------------
+
+/** `GET /me/account` -- the signed-in client's custodial account balance,
+ * including unallocated funds available to reuse or return. */
+export function useMyAccount(session: Session | undefined) {
+  return useQuery({
+    queryKey: queryKeys.me.account(session?.walletAddress),
+    queryFn: () => apiGet<AccountResponse>("/me/account", session?.token),
+    enabled: Boolean(session),
+    retry: false,
+  });
+}
 
 /** `GET /me/bookings` -- "My bookings": every booking the signed-in wallet
  * is the client on, across every provider. */

@@ -298,6 +298,7 @@ import { readCustomer } from "./anchor/sep12.js";
 import { requireFreshAnchorJwt } from "./services/auth.js";
 import type { AnchorFetchLike } from "./anchor/http.js";
 import type { UsdcTrustlineDeps } from "./anchor/trustline.js";
+import { getUnallocatedFunds } from "./services/unallocatedFunds.js";
 import {
   CashOutNotFoundError,
   InsufficientBalanceError,
@@ -1305,12 +1306,62 @@ export function createApp(dependencies: AppDependencies): App {
     if (!user.funded || !user.usdcTrustline) {
       ensureAccountReadyInBackground(db, walletAddress, accountReadyDeps);
     }
+    // The anchor or Horizon being unreachable must not take the account
+    // page down with it: report nothing available rather than a 500.
+    const unallocated = await getUnallocatedFunds(db, walletAddress, {
+      fetchImpl: resolvedCashOutDeps.fetchImpl,
+      readBalance: resolvedCashOutDeps.readBalance,
+    }).catch(() => ({
+      balance: "0",
+      unallocated: "0",
+      unallocatedBalance: "0",
+      asset: "USDC",
+      hasTrustline: false,
+      belowWithdrawalMinimum: false,
+    }));
     return c.json({
       walletAddress: user.walletAddress,
       displayName: user.displayName,
       funded: user.funded,
       usdcTrustline: user.usdcTrustline,
+      unallocatedBalance: unallocated.unallocated,
+      unallocated,
     });
+  });
+
+  app.post("/me/account/return", requirePactlyAuth, idempotency, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
+    if (!amount) return c.json({ code: "invalid_request", message: "amount is required." }, 400);
+    const assertion = await verifyMoneyAssertionToken(c.req.header(ASSERTION_HEADER) ?? "").catch(() => null);
+    if (assertion?.walletAddress !== c.get("walletAddress")) {
+      return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
+    }
+    try {
+      return c.json(await startCashOut(db, c.get("walletAddress"), amount, resolvedCashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/me/account/return/:id/submit", requirePactlyAuth, idempotency, async (c) => {
+    const id = c.req.param("id");
+    const body = await c.req.json().catch(() => undefined);
+    const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : "";
+    if (!id || !signedXdr) return c.json({ code: "invalid_request", message: "id and signedXdr are required." }, 400);
+    const assertion = await verifyMoneyAssertionToken(c.req.header(ASSERTION_HEADER) ?? "").catch(() => null);
+    if (assertion?.walletAddress !== c.get("walletAddress")) {
+      return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this return with your passkey." }, 403);
+    }
+    try {
+      return c.json(await submitCashOut(db, c.get("walletAddress"), id, signedXdr, resolvedCashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
   });
 
   /** Signs an unsigned envelope with the caller's own custodial key -- the
